@@ -17,7 +17,15 @@ export function setupDeskControls() {
   bindVolume("liveSongVol", "song_volume");
   bindVolume("liveBgmVol", "bgm_volume");
 
-  el("liveSyncOffset").onchange = (e) => {
+  const offset = el("liveSyncOffset");
+  let editingOffset = false;
+  offset.oninput = () => { editingOffset = true; };
+  offset.onblur = () => {
+    editingOffset = false;
+    offset.value = configuration?.settings.song_sync_offset_ms ?? 800;
+  };
+  offset.onchange = (e) => {
+    editingOffset = false;
     const v = Math.max(0, Math.min(4000, Math.round(Number(e.target.value) || 0)));
     e.target.value = v;
     pushLiveAudio({ song_sync_offset_ms: v });
@@ -34,9 +42,7 @@ export function setupDeskControls() {
       el("liveSongVol").value = s.song_volume ?? 95;
       el("liveSongVolVal").textContent = (s.song_volume ?? 95) + "%";
     }
-    if (el("liveSyncOffset")) {
-      el("liveSyncOffset").value = s.song_sync_offset_ms ?? 800;
-    }
+    if (!editingOffset) offset.value = s.song_sync_offset_ms ?? 800;
     if (el("liveBgmVol")) {
       el("liveBgmVol").value = s.bgm_volume ?? 25;
       el("liveBgmVolVal").textContent = (s.bgm_volume ?? 25) + "%";

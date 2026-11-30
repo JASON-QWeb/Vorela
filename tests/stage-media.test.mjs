@@ -219,6 +219,28 @@ test("first heartbeat and first SSE after clock rollback use the server's monoto
   }
 });
 
+test("a faster heartbeat after rollback cannot revive a caption already cleared at 950ms", async () => {
+  const first = Promise.withResolvers();
+  const { app, boot, send, node, response, network, advanceTo, wallTime, rollBackClock, rtcSdk } = await stage(() => first.promise);
+  const line = { ...boot, rtc: { channel_id: "42" }, live_id: "room", subtitle: "same words",
+    subtitle_until: wallTime() + 1200, subtitle_deadline_ms: 1200, subtitle_ttl_ms: 950 };
+  connectableRtc(rtcSdk);
+  advanceTo(250);
+  rollBackClock(1000);
+  first.resolve(response({ ...line, server_time_ms: 250 }));
+  await turn();
+  assert.equal(node("sub").textContent, line.subtitle);
+  advanceTo(950);
+  assert.equal(node("sub").textContent, "");
+  advanceTo(1000);
+  network.heartbeat = () => response({ ...line, server_time_ms: 1000, subtitle_ttl_ms: 200 });
+  await app.poll();
+  assert.equal(node("sub").textContent, "");
+  send(2, "subtitle_state", { live_id: "room", subtitle: "" });
+  send(3, "subtitle_state", { ...line, media_version: 3 });
+  assert.equal(node("sub").textContent, "");
+});
+
 test("captions follow the RTC room and clear on dance preparation, session changes and lease release", async () => {
   const { app, send, node, rtcSdk, timers, listeners, wallTime } = await stage();
   const sub = node("sub"), rtc = { channel_id: "42" };

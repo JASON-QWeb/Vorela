@@ -18,7 +18,8 @@ export function stageCaptions(node, visible) {
   }
 
   function clear() {
-    line = null;
+    // Keep the deadline across an empty snapshot or temporary loss of visibility.
+    if (line) line.text = "";
     render();
   }
 
@@ -31,7 +32,9 @@ export function stageCaptions(node, visible) {
     wallOffset = Math.max(wallOffset, Date.now() - performance.now());
     let deadline = serverDeadline ? clockOffset + end : Math.min(performance.now() + ttl, until - wallOffset);
     const id = serverDeadline ? end : until;
-    if (!serverDeadline && line?.liveId === liveId && line.id === id) deadline = Math.min(deadline, line.deadline);
+    if (line?.liveId === liveId && line.id === id && Number.isFinite(line.deadline)) {
+      deadline = Math.min(deadline, line.deadline);
+    }
     line = { liveId, text, id, deadline };
     render();
   }

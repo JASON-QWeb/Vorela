@@ -44,7 +44,7 @@ async function studio(t) {
   button.disabled = true;
   const select = document.querySelectorAll;
   document.querySelectorAll = query => query === "[data-live-control]" ? [button] : select(query);
-  for (const name of ["subtitles", "actions", "action_gap", "max_minutes"]) {
+  for (const name of ["subtitles", "actions", "action_gap", "max_minutes", "song_sync_offset_ms"]) {
     const element = settingsHtml.match(new RegExp('<(input|textarea)\\b[^>]*name="' + name + '"[^>]*>'));
     assert.ok(element, name);
     el(name).name = name;
@@ -58,7 +58,7 @@ async function studio(t) {
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
   }
-  const cfg = { subtitles: false, actions: [], action_gap: 12, max_minutes: 5 };
+  const cfg = { subtitles: false, actions: [], action_gap: 12, max_minutes: 5, song_sync_offset_ms: 800 };
   const state = { phase: "idle", metrics: {}, events: [], bgm_requests: [], choreo: false };
   const requests = [], delayed = {}, timers = new Map();
   let revision = 0, subtitleRevision = { boot: "test", seq: 0, edit: null };
@@ -91,6 +91,7 @@ async function studio(t) {
       remoteCaption(body.subtitles, body.edit_id);
       return Response.json({ ok: true, subtitles: cfg.subtitles, subtitle_revision: subtitleRevision });
     }
+    if (path === "/api/audio-live") Object.assign(cfg, body);
     if (path === "/api/choreo") state.choreo = body.on;
     if (path === "/api/status") {
       const response = Response.json({ ...state, choreo_available: !!cfg.actions.length,
@@ -192,5 +193,31 @@ test("desk and settings bind live captions, pose reset and the configured action
     await el("save").click();
     assert.deepEqual(requests.findLast(req => req.method === "PATCH").body, { actions: ["turn", "nod"] });
     assert.equal(settings.settingsDirty(), false);
+  });
+
+  await t.test("typing an audio offset during an action-gap save survives until change commits it", async () => {
+    const { settingsDirty } = await import("../web/settings.js");
+    for (const [id, value] of [["song_sync_offset_ms", 950], ["liveSyncOffset", 1050]]) {
+      const field = el(id), events = id === "liveSyncOffset" ? field : el("settings");
+      const previous = cfg.song_sync_offset_ms, start = requests.length;
+      delayed.patch = Promise.withResolvers();
+      delayed.patchStarted = Promise.withResolvers();
+      el("action_gap").value = String(cfg.action_gap + 1);
+      const saving = el("save").click();
+      await delayed.patchStarted.promise;
+      field.value = String(value);
+      await events.dispatch("input", { target: field });
+      delayed.patch.resolve();
+      await saving;
+      assert.equal(field.value, String(value), id);
+      assert.equal(cfg.song_sync_offset_ms, previous);
+      if (id === "song_sync_offset_ms") assert.equal(settingsDirty(), true);
+      assert.equal(requests.slice(start).some(r => r.body && "song_sync_offset_ms" in r.body), false);
+      await events.dispatch("change", { target: field });
+      await field.dispatch("blur");
+      await flush();
+      assert.equal(cfg.song_sync_offset_ms, value);
+      assert.equal(settingsDirty(), false);
+    }
   });
 });

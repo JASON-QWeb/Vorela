@@ -91,6 +91,7 @@ export function confirmAction(title, desc, verb) {
 }
 export let configuration;
 const formBaseline = new Map();
+const liveInputDrafts = new Set();
 const displayedValue = field => field.type === "checkbox" ? field.checked : String(field.value);
 
 function fillSettings(fields, submitted) {
@@ -99,14 +100,17 @@ function fillSettings(fields, submitted) {
     if (key === "revision") continue;
     const field = form.elements.namedItem(key);
     if (field?.name !== key) continue;
-    const draft = submitted?.has(key) && !liveAudio.supports(key) && displayedValue(field) !== submitted.get(key);
+    const current = displayedValue(field);
+    if (submitted?.get(key) === current) liveInputDrafts.delete(key);
+    const formDraft = submitted?.has(key) && !liveAudio.supports(key) && current !== submitted.get(key);
     // Measure the normalized server value without disturbing the draft or its caret.
-    const target = draft ? field.cloneNode(true) : field;
+    const target = formDraft || liveInputDrafts.has(key) ? field.cloneNode(true) : field;
     if (target.type === "checkbox") target.checked = value;
     else target.value = Array.isArray(value) ? value.join("\n") : value;
     const baseline = displayedValue(target);
     formBaseline.set(key, baseline);
-    if (draft && displayedValue(field) !== baseline) dirty = true;
+    if (formDraft && current !== baseline) dirty = true;
+    if (current === baseline) liveInputDrafts.delete(key);
   }
 }
 
@@ -125,7 +129,10 @@ const liveAudio = liveAudioSaver({
     node.textContent = error ? t("直播调控或音频设置尚未保存 · {0}", error.message) : "";
   },
 });
-export const pushLiveAudio = patch => liveAudio.push(patch);
+export function pushLiveAudio(patch) {
+  for (const key of Object.keys(patch)) liveInputDrafts.delete(key);
+  liveAudio.push(patch);
+}
 export function readLiveControls() {
   const overlay = liveAudio.overlay();
   return (values, revision) => {
@@ -139,7 +146,7 @@ export function readLiveControls() {
 }
 let dirty = false;
 /** The settings form has edits that were not saved. */
-export const settingsDirty = () => dirty || liveAudio.hasPending();
+export const settingsDirty = () => dirty || liveInputDrafts.size > 0 || liveAudio.hasPending();
 let onUpdate = () => {}, onLiveUpdate = () => {};
 const promptDocs = new Map();
 const promptErrors = new Map();
@@ -481,7 +488,8 @@ export function setupConfig(updated, liveUpdated = () => {}) {
   onLiveUpdate = liveUpdated;
   el("settings").addEventListener("submit", (e) => e.preventDefault());
   el("settings").addEventListener("input", ({ target }) => {
-    if (!liveAudio.supports(target.name) || !target.validity.valid) dirty = true;
+    if (liveAudio.supports(target.name)) liveInputDrafts.add(target.name);
+    else dirty = true;
   });
   el("settings").addEventListener("change", ({ target }) => {
     if (!configuration || !liveAudio.supports(target.name) || !target.validity.valid) return;
