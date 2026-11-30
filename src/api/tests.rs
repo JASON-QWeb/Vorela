@@ -99,7 +99,7 @@ async fn composer_routes_count_unicode_codepoints_before_requesting_playback() -
         ("/api/soundcheck", "", 600, "请先打开独立舞台"),
     ] {
         for count in [limit, limit + 1] {
-            let mut body = json!({"text": format!(" {}\n", "🎵".repeat(count))});
+            let mut body = json!({"text": format!("\u{85}{}\n", "🎵".repeat(count))});
             if !kind.is_empty() {
                 body["kind"] = json!(kind);
             }
@@ -127,6 +127,21 @@ async fn composer_routes_count_unicode_codepoints_before_requesting_playback() -
         }
     }
     server.abort();
+    Ok(())
+}
+
+#[test]
+fn composer_trims_unicode_white_space_before_counting() -> Result<()> {
+    let cases: Vec<(String, String)> = serde_json::from_str(include_str!(
+        "../../tests/fixtures/composer-whitespace.json"
+    ))?;
+    for (raw, expected) in cases {
+        if expected.is_empty() {
+            assert!(text(&raw, SPEECH_LIMIT).is_err());
+        } else {
+            assert_eq!(text(&raw, expected.chars().count())?, expected);
+        }
+    }
     Ok(())
 }
 

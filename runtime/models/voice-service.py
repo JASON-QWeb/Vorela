@@ -34,6 +34,7 @@ ZONOS_FILES = (
 
 class SpeechRequest(BaseModel):
     model: str
+    # pydantic-core strips Unicode White_Space before counting, as the Rust API does.
     input: constr(strip_whitespace=True, min_length=1, max_length=600)
     voice: str | None = None
     response_format: str = "wav"

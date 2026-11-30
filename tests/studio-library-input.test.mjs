@@ -93,7 +93,7 @@ async function checkCatalog({ el, calls, state, tick }, c) {
   assert.equal(select.value, "");
   assert.equal(select.options[0].text, "没有匹配曲目");
   assert.equal(el(c.count).textContent, "匹配 0 / 3 首");
-  for (const id of [c.preview, c.remove, ...(!bgm ? ["playTrack"] : [])]) assert.equal(el(id).disabled, true);
+  for (const id of [c.preview, c.remove, bgm ? "playBgm" : "playTrack"]) assert.equal(el(id).disabled, true);
   for (const id of [c.clear, "toggleBgm", "nextBgm"]) assert.equal(el(id).disabled, false);
   await edit(field, "");
   assert.equal(select.value, "2");
@@ -229,7 +229,7 @@ async function checkComposer({ el, calls, state, tick }) {
       state.phase = "live";
       await tick();
     }
-    await edit(line, " " + text + "\n");
+    await edit(line, "\u0085" + text + "\n");
     assert.equal(counter.textContent, limit + " / " + limit);
     assert.equal(line.getAttribute("aria-invalid"), "false");
     if (mode !== "action") {
@@ -249,6 +249,18 @@ async function checkComposer({ el, calls, state, tick }) {
   }
 }
 
+async function checkComposerWhitespace({ el, calls }) {
+  const cases = JSON.parse(await readFile(new URL("./fixtures/composer-whitespace.json", import.meta.url)));
+  for (const [raw, expected] of cases) {
+    await edit(el("line"), raw);
+    assert.equal(el("charCount").textContent, Array.from(expected).length + " / 600");
+    const before = calls.length;
+    await el("send").click();
+    if (expected) assert.deepEqual(calls.findLast(c => c.path === "/api/command").body, { kind: "say", text: expected });
+    else assert.equal(calls.length, before);
+  }
+}
+
 test("Desk library selection, keyboard actions and Unicode limits", async t => {
   const ui = await desk(t);
   for (const c of catalogs) {
@@ -258,6 +270,7 @@ test("Desk library selection, keyboard actions and Unicode limits", async t => {
     });
     await t.test(c.path + " clear uses the whole catalog even with zero matches", () => checkClear(ui, c));
   }
+  await t.test("the counter and submitted text use Unicode White_Space", () => checkComposerWhitespace(ui));
   await t.test("speech, reply, stage sound check and action enforce their codepoint boundaries", () => checkComposer(ui));
   await t.test("Enter uses the adjacent action and respects IME, repeats and disabled buttons", sub => checkShortcuts(sub, ui));
 });

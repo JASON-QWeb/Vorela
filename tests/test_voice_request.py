@@ -1,5 +1,6 @@
 """Run with the local voice service's Python environment."""
 
+import json
 from pathlib import Path
 import runpy
 import sys
@@ -17,10 +18,18 @@ class VoiceInputTest(unittest.TestCase):
         finally:
             sys.path.pop(0)
         text = "🎵" * 598 + "e\u0301"
-        self.assertEqual(request(model="voice", input=f" {text}\n").input, text)
+        self.assertEqual(request(model="voice", input=f"\u0085{text}\n").input, text)
         for invalid in (text + "字", "   "):
             with self.assertRaises(ValidationError):
                 request(model="voice", input=invalid)
+        cases = Path(__file__).with_name("fixtures") / "composer-whitespace.json"
+        for raw, expected in json.loads(cases.read_text(encoding="utf-8")):
+            with self.subTest(raw=ascii(raw)):
+                if expected:
+                    self.assertEqual(request(model="voice", input=raw).input, expected)
+                else:
+                    with self.assertRaises(ValidationError):
+                        request(model="voice", input=raw)
 
 
 if __name__ == "__main__":

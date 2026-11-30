@@ -40,4 +40,6 @@ python3 scripts/check-i18n.py
 
 Rust 单元测试随模块存放。抖音模块另有 4,006 条上游 Go 输出作为对照，更新步骤见[录制说明](https://github.com/JASON-QWeb/Live3D/blob/main/scripts/douyin/README.md)。
 
+运行 `uv run tests/browser/studio_controls.py` 可用本机 Chrome 验证曲库播放、凭据保存和输入字数。测试需要 FFmpeg，并在临时数据目录启动控制台。
+
 `target/` 是 Cargo 缓存，`dist/` 是发布产物。本机的 `.env`、角色素材 `avatars/`、设计过程文件 `design/` 和录制输出 `output/` 由 Git 忽略。打包时只有构建脚本列出的角色文本会被选入；同一提交在没有这些可选文本的机器上仍能构建。

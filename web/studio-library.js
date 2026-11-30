@@ -154,7 +154,7 @@ export function setupLibrary() {
   function updateButtons() {
     el("previewTrack").disabled = el("removeTrack").disabled = !el("tracks").value;
     el("clearTracks").disabled = !tracks.size;
-    el("previewBgm").disabled = el("removeBgm").disabled = !el("bgmTracks").value;
+    el("playBgm").disabled = el("previewBgm").disabled = el("removeBgm").disabled = !el("bgmTracks").value;
     el("clearBgm").disabled = !bgm.size;
     updatePlayback();
   }

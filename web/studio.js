@@ -54,8 +54,13 @@ function setButtonLabel(button, text) {
 
 const composerLimit = () => mode === "action" ? 500 : 600;
 
+function trimComposerText(value) {
+  // Keep the first through last non-White_Space code point, matching Rust's str::trim.
+  return value.match(/\P{White_Space}(?:.*\P{White_Space})?/su)?.[0] ?? "";
+}
+
 function updateCharCount() {
-  const line = el("line"), count = Array.from(line.value.trim()).length, limit = composerLimit();
+  const line = el("line"), count = Array.from(trimComposerText(line.value)).length, limit = composerLimit();
   const counter = el("charCount");
   counter.textContent = count + " / " + limit;
   counter.classList.toggle("is-limit", count >= limit);
@@ -63,7 +68,7 @@ function updateCharCount() {
 }
 
 function composerText(emptyMessage) {
-  const text = el("line").value.trim(), limit = composerLimit();
+  const text = trimComposerText(el("line").value), limit = composerLimit();
   if (!text) throw Error(t(emptyMessage));
   if (Array.from(text).length > limit) throw Error(t("请输入 1 至 {0} 字", limit));
   return text;
@@ -556,15 +561,17 @@ action("previewBgm", async () => {
   );
 });
 
-el("bgmTracks").onchange = async () => {
+async function playSelectedBgm() {
   const id = el("bgmTracks").value;
-  if (id && (state?.bgm_playing || state?.current_bgm)) {
-    try {
-      await api("/api/bgm/control", { action: "select", id });
-      await tick();
-    } catch (e) {
-      notify(e.message);
-    }
+  if (!id) return;
+  await api("/api/bgm/control", { action: "select", id });
+  await tick();
+}
+
+action("playBgm", playSelectedBgm);
+el("bgmTracks").onchange = () => {
+  if (state?.bgm_playing || state?.current_bgm) {
+    return playSelectedBgm().catch(e => notify(e.message));
   }
 };
 
