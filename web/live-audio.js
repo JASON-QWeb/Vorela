@@ -101,13 +101,12 @@ export function liveAudioSaver({ write, syncForm, unsaved, delay = ms => new Pro
         edits.inFlight = dirtyFields();
         edits.pending = {};
         try {
-          // A live route may already have acknowledged edits while this save waited.
-          // Only unacknowledged fields can supersede the form snapshot.
-          const patch = { ...edits.inFlight, ...fields };
-          for (const [key, value] of Object.entries(edits.inFlight)) {
-            if (latest.get(key).revision > version) patch[key] = value;
+          const patch = { ...edits.inFlight };
+          for (const [key, value] of Object.entries(fields)) {
+            // A newer live edit may already have been acknowledged while the form waited.
+            if ((latest.get(key)?.revision ?? 0) <= version) patch[key] = value;
           }
-          await save(patch);
+          if (Object.keys(patch).length) await save(patch);
           edits.failed.clear();
           unsaved(null);
         } catch (error) {

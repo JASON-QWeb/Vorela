@@ -2,10 +2,39 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { studioDocument } from "./helpers/studio-document.mjs";
+import { liveAudioSaver } from "../web/live-audio.js";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const html = await readFile(new URL("../web/index.html", import.meta.url), "utf8");
 const settingsHtml = await readFile(new URL("../web/settings.html", import.meta.url), "utf8");
+
+test("a retry that confirms newer subtitles takes precedence over a queued form save", async () => {
+  for (const fields of [{ subtitles: true, action_gap: 7 }, { subtitles: true }]) {
+    const first = Promise.withResolvers(), writes = [];
+    const saver = liveAudioSaver({
+      write: async (patch, path) => {
+        writes.push({ path, patch: { ...patch } });
+        if (writes.length === 1) await first.promise;
+      },
+      syncForm() {}, unsaved() {}, delay: async () => {},
+    });
+    saver.push({ subtitles: true });
+    const flushing = saver.flush();
+    await turn();
+    const saving = saver.saveSettings(fields, async patch => writes.push({ path: "/api/config", patch }));
+    saver.push({ subtitles: false });
+    first.reject(new TypeError("Network lost"));
+    await flushing;
+    await saving;
+    await saver.flush();
+    const expected = [
+      { path: "/api/live-controls", patch: { subtitles: true } },
+      { path: "/api/live-controls", patch: { subtitles: false } },
+    ];
+    if ("action_gap" in fields) expected.push({ path: "/api/config", patch: { action_gap: 7 } });
+    assert.deepEqual(writes, expected);
+  }
+});
 
 async function studio(t) {
   const document = studioDocument(), el = document.getElementById;
