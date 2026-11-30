@@ -13,7 +13,7 @@ from mlx_audio.audio_io import write
 from mlx_audio.tts import load
 from model_fetch import fetch, report
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, constr
 import uvicorn
 
 
@@ -34,7 +34,8 @@ ZONOS_FILES = (
 
 class SpeechRequest(BaseModel):
     model: str
-    input: str = Field(min_length=1, max_length=500)
+    # pydantic-core strips Unicode White_Space before counting, as the Rust API does.
+    input: constr(strip_whitespace=True, min_length=1, max_length=600)
     voice: str | None = None
     response_format: str = "wav"
     ref_audio: str | None = None
@@ -144,11 +145,8 @@ async def speech(request: SpeechRequest):
         raise HTTPException(400, "This voice is not configured for the selected model")
     if request.ref_audio or request.ref_text or request.response_format != "wav":
         raise HTTPException(400, "Local speech uses the configured voice and WAV output")
-    text = request.input.strip()
-    if not text:
-        raise HTTPException(400, "Speech input is empty")
     audio = await asyncio.get_running_loop().run_in_executor(
-        app.state.worker, render, app.state.models, request.model, text
+        app.state.worker, render, app.state.models, request.model, request.input
     )
     return Response(audio, media_type="audio/wav")
 

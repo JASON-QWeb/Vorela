@@ -239,8 +239,8 @@ async function imeShortcut(ui) {
 }
 
 async function unicodeDraft(ui) {
-  const { el, buttons, commands } = ui;
-  const emoji = "😀".repeat(600), row = chat(5, "小青", emoji);
+  const { el, buttons, commands, previews } = ui;
+  const emoji = "😀".repeat(600), row = chat(5, "小青", "\u0085" + emoji + "花");
   const textarea = html.match(/<textarea\b[^>]*\bid="line"[^>]*>/)[0];
   const nativeLimit = Number(textarea.match(/\bmaxlength="(\d+)"/i)?.[1] ?? Infinity);
   assert.ok(nativeLimit >= emoji.length, "the browser must accept 600 astral characters");
@@ -251,19 +251,31 @@ async function unicodeDraft(ui) {
   await el("send").click();
   assert.deepEqual(commands.at(-1), { kind: "reply", text: emoji, viewer: row.author });
   await buttons()[0].click();
-  assert.equal(commands.at(-1).text, emoji);
+  assert.deepEqual(commands.at(-1), { kind: "reply", text: emoji, viewer: row.author });
 
   const mixed = "字".repeat(599) + "😀";
+  await buttons()[1].click();
+  const sent = commands.length, auditioned = previews.length;
   await ui.edit(mixed + "🌸");
-  assert.equal(el("line").value, mixed);
-  assert.equal(el("charCount").textContent, "600 / 600");
+  assert.equal(el("line").value, mixed + "🌸");
+  assert.equal(el("charCount").textContent, "601 / 600");
+  await el("audition").click();
+  await el("send").click();
+  assert.equal(previews.length, auditioned);
+  assert.equal(commands.length, sent);
   await ui.edit("插" + mixed, {}, 1);
-  assert.equal(el("line").value, mixed, "editing a full draft must preserve the untouched suffix");
-  assert.equal(el("line").selectionEnd, 0);
+  assert.equal(el("line").value, "插" + mixed, "editing a full draft must preserve the untouched suffix");
+  assert.equal(el("line").selectionEnd, 1);
   await ui.edit(emoji + "花", { isComposing: true });
   assert.equal(el("line").value, emoji + "花");
   await el("line").dispatch("compositionend");
-  assert.equal(el("line").value, emoji);
+  assert.equal(el("line").value, emoji + "花");
+  assert.equal(el("line").getAttribute("aria-invalid"), "true");
+  await ui.edit("\u0085" + mixed + "\u3000");
+  await el("audition").click();
+  assert.deepEqual(previews.at(-1), { path: "/api/preview/reply", text: mixed, viewer: row.author });
+  await el("send").click();
+  assert.deepEqual(commands.at(-1), { kind: "reply", text: mixed, viewer: row.author });
 }
 
 async function giftMetadata(ui) {

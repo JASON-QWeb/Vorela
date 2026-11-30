@@ -216,6 +216,78 @@ async fn remembering_an_obs_port_publishes_the_saved_settings() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn composer_routes_count_unicode_codepoints_before_requesting_playback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let mut config = app.config();
+    config.tts_endpoint.clear();
+    config.llm_endpoint.clear();
+    app.set_config(config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server =
+        tokio::spawn(axum::serve(listener, routes().with_state(app.clone())).into_future());
+    for (path, kind, limit, next_error) in [
+        ("/api/command", "say", 600, "请先建立数字人连线"),
+        ("/api/command", "reply", 600, "请先建立数字人连线"),
+        ("/api/command", "action", 500, "请先建立数字人连线"),
+        ("/api/preview", "", 600, "无法连接语音服务"),
+        (
+            "/api/preview/reply",
+            "",
+            600,
+            "请在设置中填写语言模型接口与模型名",
+        ),
+        ("/api/soundcheck", "", 600, "请先打开独立舞台"),
+    ] {
+        for count in [limit, limit + 1] {
+            let mut body = json!({"text": format!("\u{85}{}\n", "🎵".repeat(count))});
+            if !kind.is_empty() {
+                body["kind"] = json!(kind);
+            }
+            let result: Value = app
+                .http
+                .post(format!("{base}{path}"))
+                .json(&body)
+                .send()
+                .await?
+                .json()
+                .await?;
+            let error = result["error"]
+                .as_str()
+                .context("expected validation or playback error")?;
+            let length_error = format!("请输入 1 至 {limit} 字");
+            let expected = if count == limit {
+                next_error
+            } else {
+                &length_error
+            };
+            assert!(
+                error.starts_with(expected),
+                "{path} {kind} {count}: {error}"
+            );
+        }
+    }
+    server.abort();
+    Ok(())
+}
+
+#[test]
+fn composer_trims_unicode_white_space_before_counting() -> Result<()> {
+    let cases: Vec<(String, String)> = serde_json::from_str(include_str!(
+        "../../tests/fixtures/composer-whitespace.json"
+    ))?;
+    for (raw, expected) in cases {
+        if expected.is_empty() {
+            assert!(text(&raw, SPEECH_LIMIT).is_err());
+        } else {
+            assert_eq!(text(&raw, expected.chars().count())?, expected);
+        }
+    }
+    Ok(())
+}
+
 fn frame_headers(claim: uuid::Uuid) -> axum::http::HeaderMap {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("x-stage-claim-id", claim.to_string().parse().unwrap());

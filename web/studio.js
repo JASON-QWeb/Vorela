@@ -1,7 +1,8 @@
-import { audienceFeed, LINE_LIMIT } from "./studio-audience.js";
+import { audienceFeed, LINE_LIMIT, trimComposerText } from "./studio-audience.js";
 import { loadDances, paintDance } from "./studio-dance.js";
 import { monitorFrames } from "./studio-monitor.js";
-import { setupOnlineBgm, paintOnlineBgm, loadBgm as loadBgmList } from "./online-bgm.js";
+import { setupLibrary, timespan } from "./studio-library.js";
+import { setupOnlineBgm } from "./online-bgm.js";
 import { t, tr, lang, setLang } from "./i18n.js";
 import {
   el,
@@ -10,6 +11,7 @@ import {
   request,
   token,
   action,
+  enterClicks,
   notify,
   confirmAction,
   setupConfig,
@@ -25,7 +27,6 @@ import {
 
 let mode = "say",
   replyViewer,
-  composing = false,
   draftRevision = 0,
   state,
   avatarUrl = "",
@@ -33,6 +34,7 @@ let mode = "say",
   timer = 0,
   statusRequest = null,
   visibleConfig = false;
+const { loadTracks, loadBgm, paintLibrary } = setupLibrary();
 const monitor = monitorFrames(request, url => { frameUrl = url; showPoster(); });
 const paintEvents = audienceFeed(prefill);
 const names = {
@@ -53,19 +55,26 @@ function setButtonLabel(button, text) {
   else button.textContent = text;
 }
 
-function updateDraft(event) {
+const composerLimit = () => mode === "action" ? 500 : LINE_LIMIT;
+
+function updateCharCount() {
+  const line = el("line"), count = Array.from(trimComposerText(line.value)).length, limit = composerLimit();
+  const counter = el("charCount");
+  counter.textContent = count + " / " + limit;
+  counter.classList.toggle("is-limit", count >= limit);
+  line.setAttribute("aria-invalid", String(count > limit));
+}
+
+function updateDraft() {
   draftRevision++;
-  const line = el("line"), characters = Array.from(line.value);
-  // HTML maxlength counts UTF-16 units. Enforce the code-point limit at the insertion, preserving its suffix.
-  if (!event?.isComposing && characters.length > LINE_LIMIT) {
-    const suffix = event ? Array.from(line.value.slice(line.selectionEnd)).length : 0;
-    const keep = Math.max(0, LINE_LIMIT - suffix);
-    const start = characters.slice(0, keep).join("").length;
-    const excess = characters.slice(keep, keep + characters.length - LINE_LIMIT).join("");
-    line.setRangeText("", start, start + excess.length, "end");
-    characters.length = LINE_LIMIT;
-  }
-  el("charCount").textContent = characters.length + " / " + LINE_LIMIT;
+  updateCharCount();
+}
+
+function composerText(emptyMessage) {
+  const text = trimComposerText(el("line").value), limit = composerLimit();
+  if (!text) throw Error(t(emptyMessage));
+  if (Array.from(text).length > limit) throw Error(t("请输入 1 至 {0} 字", limit));
+  return text;
 }
 
 function tab(id) {
@@ -103,13 +112,6 @@ langButton.onclick = async () => {
     return;
   if (!setLang(lang === "en" ? "zh" : "en")) notify(t("无法保存语言选择，浏览器禁止了本地存储"));
 };
-
-function timespan(ms) {
-  const secs = Math.max(0, Math.floor(ms / 1000));
-  return [Math.floor(secs / 3600), Math.floor(secs / 60) % 60, secs % 60]
-    .map((n) => String(n).padStart(2, "0"))
-    .join(":");
-}
 
 function showPoster() {
   const source = frameUrl || avatarUrl;
@@ -193,7 +195,7 @@ function paint(v) {
   const restarted = state && state.boot_id !== v.boot_id;
   if (restarted) monitor.clear();
   state = v;
-  paintOnlineBgm(v);
+  paintLibrary(v);
   const live = v.phase === "live";
   const douyin = el("douyinState");
   douyin.textContent = v.douyin ? t("抖音弹幕 · {0}", tr(v.douyin)) : "";
@@ -209,7 +211,6 @@ function paint(v) {
   el("interrupt").disabled = !live;
   for (const id of ["reference", "removeRef"]) el(id).disabled = !live;
   paintDance(v);
-  el("playTrack").disabled = !live || !el("tracks").value;
   el("toggleBgm").textContent = t(v.bgm_playing || v.current_bgm ? "暂停 BGM" : "开启 BGM");
   el("bgmNow").textContent = bgmLabel(v);
   el("soundcheck").disabled = !!busy() || !v.output;
@@ -374,6 +375,7 @@ function setMode(next) {
   el("soundcheck").hidden = mode !== "say";
   el("audition").hidden = mode === "action";
   setButtonLabel(el("audition"), t(mode === "reply" ? "试听回复" : "本机试听"));
+  updateCharCount();
 }
 el("modes").onclick = (e) => {
   const button = e.target.closest("button");
@@ -400,17 +402,12 @@ for (const button of quickActions) {
 
 el("line").addEventListener("input", updateDraft);
 el("line").addEventListener("compositionstart", () => {
-  composing = true;
   draftRevision++;
 });
-el("line").addEventListener("compositionend", event => {
-  composing = false;
-  updateDraft(event);
-});
+el("line").addEventListener("compositionend", updateDraft);
 
 action("send", async () => {
-  const text = el("line").value.trim();
-  if (!text) throw Error(t("请输入播出内容"));
+  const text = composerText("请输入播出内容");
   const sentRevision = draftRevision;
   await api("/api/command", { kind: mode, text, viewer: replyViewer });
   if (sentRevision === draftRevision) {
@@ -421,13 +418,7 @@ action("send", async () => {
   await tick();
 });
 
-el("line").onkeydown = (e) => {
-  if (composing || e.isComposing || e.keyCode === 229) return;
-  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-    e.preventDefault();
-    if (!e.repeat) el("send").click();
-  }
-};
+enterClicks(el("line"), el("send"), true);
 
 action("interrupt", async () => {
   await api("/api/command", { kind: "interrupt" });
@@ -435,8 +426,7 @@ action("interrupt", async () => {
 });
 
 action("soundcheck", async () => {
-  const text = el("line").value.trim();
-  if (!text) throw Error(t("请输入试音文字"));
+  const text = composerText("请输入试音文字");
   await api("/api/soundcheck", { text });
   notify(t("已向独立舞台发送试音"));
   await tick();
@@ -444,8 +434,7 @@ action("soundcheck", async () => {
 
 let audioUrl = "";
 action("audition", async () => {
-  const text = el("line").value.trim();
-  if (!text) throw Error(t("请输入要试听的文字"));
+  const text = composerText("请输入要试听的文字");
   setButtonLabel(el("audition"), t("合成中…"));
   try {
     const r = await request(mode === "reply" ? "/api/preview/reply" : "/api/preview", {
@@ -479,134 +468,10 @@ async function fileEvent(input, path) {
 }
 el("reference").onchange = (e) => fileEvent(e.target, "/api/reference/" + el("refKind").value);
 
-const AUDIO_EXT_RE = /\.(mp3|wav|flac|m4a|aac|ogg|opus|aiff|aif|wma|webm|mp4)$/i;
-function isImportableAudio(file, allowMp4) {
-  if (!file || !file.name || file.name.startsWith(".")) return false;
-  if (file.type && file.type.startsWith("audio/")) return true;
-  if (allowMp4 && file.type === "video/mp4") return true;
-  if (!allowMp4 && /\.mp4$/i.test(file.name)) return false;
-  return AUDIO_EXT_RE.test(file.name);
-}
-
-function fileExt(name) {
-  const m = /\.([^.]+)$/.exec(name);
-  return m ? m[1].toLowerCase() : "";
-}
-
-async function importAudioBatch(rawFiles, input, { endpoint, statusId, detailsId, allowMp4, onDone }) {
-  const files = Array.from(rawFiles)
-    .filter((f) => isImportableAudio(f, allowMp4))
-    .sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));
-  if (!files.length) {
-    notify(t("所选内容中未找到可导入的音频文件"));
-    input.value = "";
-    return;
-  }
-  const status = el(statusId);
-  const details = el(detailsId);
-  const errors = details.querySelector("ul");
-  let imported = 0;
-  let skipped = 0;
-  let failed = 0;
-  input.disabled = true;
-  status.hidden = false;
-  details.hidden = true;
-  details.open = false;
-  errors.replaceChildren();
-  try {
-    for (const [index, file] of files.entries()) {
-      status.textContent = t("正在导入第 {0} / {1} 首…", index + 1, files.length);
-      const title = file.name.replace(/\.[^.]+$/, "");
-      const ext = fileExt(file.name);
-      const headers = ext ? { "X-File-Ext": ext } : undefined;
-      try {
-        await request(endpoint + encodeURIComponent(title), {
-          method: "PUT",
-          headers,
-          body: file,
-        });
-        imported += 1;
-      } catch (error) {
-        if (/已存在/.test(error.raw ?? error.message)) {
-          skipped += 1;
-        } else {
-          failed += 1;
-          const item = document.createElement("li");
-          item.textContent = `${file.name}：${error.message}`;
-          errors.append(item);
-        }
-      }
-    }
-    const parts = [t("新增 {0} 首", imported)];
-    if (skipped) parts.push(t("跳过已存在 {0} 首", skipped));
-    if (failed) parts.push(t("失败 {0} 首", failed));
-    status.textContent = parts.join(" · ");
-    details.hidden = failed === 0;
-    if (imported) await onDone();
-  } catch (error) {
-    notify(error.message);
-  } finally {
-    input.value = "";
-    input.disabled = false;
-  }
-}
-
-async function loadTracks() {
-  const items = await api("/api/tracks"),
-    select = el("tracks"),
-    old = select.value;
-  select.replaceChildren();
-  if (!items.length) select.add(new Option(t("曲库为空"), ""));
-  for (const track of items) {
-    const tag = track.source_ext ? t(" · 原音质") : "";
-    select.add(new Option(track.title + " · " + timespan(track.duration_ms) + tag, track.id));
-  }
-  if (items.some((track) => track.id === old)) select.value = old;
-  el("trackCount").textContent = items.length ? t("共 {0} 首", items.length) : "";
-  el("removeTrack").disabled = !items.length;
-  el("clearTracks").disabled = !items.length;
-  el("previewTrack").disabled = !items.length;
-  el("playTrack").disabled = !items.length || state?.phase !== "live";
-}
-
-el("addTrack").onchange = (e) =>
-  importAudioBatch(e.currentTarget.files, e.currentTarget, {
-    endpoint: "/api/tracks/",
-    statusId: "trackImportStatus",
-    detailsId: "trackImportErrors",
-    allowMp4: true,
-    onDone: loadTracks,
-  });
-
-el("addTrackFolder").onchange = (e) =>
-  importAudioBatch(e.currentTarget.files, e.currentTarget, {
-    endpoint: "/api/tracks/",
-    statusId: "trackImportStatus",
-    detailsId: "trackImportErrors",
-    allowMp4: true,
-    onDone: loadTracks,
-  });
-
-el("addBgm").onchange = (e) =>
-  importAudioBatch(e.currentTarget.files, e.currentTarget, {
-    endpoint: "/api/bgm/",
-    statusId: "bgmImportStatus",
-    detailsId: "bgmImportErrors",
-    allowMp4: false,
-    onDone: loadBgm,
-  });
-
-el("addBgmFolder").onchange = (e) =>
-  importAudioBatch(e.currentTarget.files, e.currentTarget, {
-    endpoint: "/api/bgm/",
-    statusId: "bgmImportStatus",
-    detailsId: "bgmImportErrors",
-    allowMp4: false,
-    onDone: loadBgm,
-  });
-
 action("playTrack", async () => {
-  await api("/api/tracks/" + el("tracks").value, {});
+  const id = el("tracks").value;
+  if (!id) return;
+  await api("/api/tracks/" + encodeURIComponent(id), {});
   notify(t("曲目已加入演唱队列"));
 });
 
@@ -641,8 +506,9 @@ action("previewTrack", async () => {
 });
 
 action("removeTrack", async () => {
-  if (await confirmAction(t("从演唱曲库移除"), t("移除所选曲目在 Vorela 中的副本。"), t("移除"))) {
-    await request("/api/tracks/" + el("tracks").value, { method: "DELETE" });
+  const id = el("tracks").value;
+  if (id && await confirmAction(t("从演唱曲库移除"), t("移除所选曲目在 Vorela 中的副本。"), t("移除"))) {
+    await request("/api/tracks/" + encodeURIComponent(id), { method: "DELETE" });
     await loadTracks();
   }
 });
@@ -655,7 +521,6 @@ action("clearTracks", async () => {
   }
 });
 
-function loadBgm() { return loadBgmList(timespan); }
 setupOnlineBgm(loadBgm, tick);
 
 action("toggleBgm", async () => {
@@ -681,15 +546,17 @@ action("previewBgm", async () => {
   );
 });
 
-el("bgmTracks").onchange = async () => {
+async function playSelectedBgm() {
   const id = el("bgmTracks").value;
-  if (id && (state?.bgm_playing || state?.current_bgm)) {
-    try {
-      await api("/api/bgm/control", { action: "select", id });
-      await tick();
-    } catch (e) {
-      notify(e.message);
-    }
+  if (!id) return;
+  await api("/api/bgm/control", { action: "select", id });
+  await tick();
+}
+
+action("playBgm", playSelectedBgm);
+el("bgmTracks").onchange = () => {
+  if (state?.bgm_playing || state?.current_bgm) {
+    return playSelectedBgm().catch(e => notify(e.message));
   }
 };
 
@@ -734,6 +601,7 @@ async function sendSimulated(kind) {
 action("simJoin", () => sendSimulated("join"));
 action("simGiftBtn", () => sendSimulated("gift"));
 action("simChat", () => sendSimulated("chat"));
+enterClicks(el("simText"), el("simChat"));
 action("clearEvents", async () => {
   await api("/api/events/clear", {});
   await tick();
@@ -769,7 +637,7 @@ action("record", async () => {
   });
 });
 
-updateDraft();
+updateCharCount();
 el("start").disabled = true;
 if (!token) {
   notify(t("请从 Vorela 应用打开控制台"));

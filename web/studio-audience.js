@@ -9,6 +9,15 @@ const isAudienceRow = row => /·(?:弹幕|礼物)$/.test(row.kind);
 const isGift = row => /·礼物$/.test(row.kind);
 const spoken = (template, ...args) => inLanguage(configuration?.settings.live_language, template, ...args);
 
+export function trimComposerText(value) {
+  // Match Rust's str::trim, including U+0085 and excluding U+FEFF.
+  return value.match(/\P{White_Space}(?:.*\P{White_Space})?/su)?.[0] ?? "";
+}
+
+function audienceDraft(text) {
+  return Array.from(trimComposerText(text)).slice(0, LINE_LIMIT).join("");
+}
+
 function giftDraft(row) {
   if (!row.gift_name) return spoken("谢谢你送的礼物！");
   return row.gift_count > 1
@@ -47,8 +56,8 @@ function rowActions(row, reply, fill, prefill, repeatedClick) {
   fill.textContent = t("填入");
   fill.onclick = click => {
     if (fill.disabled || repeatedClick(click)) return;
-    if (isGift(row)) prefill("say", giftDraft(row));
-    else prefill("reply", row.raw_text ?? row.text, row.author);
+    if (isGift(row)) prefill("say", audienceDraft(giftDraft(row)));
+    else prefill("reply", audienceDraft(row.raw_text ?? row.text), row.author);
   };
   group.append(reply, fill);
   return group;
@@ -88,7 +97,7 @@ export function audienceFeed(prefill) {
       const text = row.raw_text ?? row.text;
       const prompt = isGift(row) ? spoken("请感谢观众送来的礼物，并回应附言（如有）：{0}", text) : text;
       await api("/api/command", {
-        kind: "reply", text: Array.from(prompt).slice(0, LINE_LIMIT).join(""), viewer: row.author,
+        kind: "reply", text: audienceDraft(prompt), viewer: row.author,
       });
       notify(t("已提交 AI 回复"));
     } finally {

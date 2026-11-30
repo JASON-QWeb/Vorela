@@ -56,6 +56,17 @@ export function notify(text) {
     el("notice").hidden = true;
   }, 6500);
 }
+export function enterClicks(input, button, withCommandKey = false) {
+  let composing = false;
+  input.addEventListener("compositionstart", () => { composing = true; });
+  input.addEventListener("compositionend", () => { composing = false; });
+  input.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || composing || event.isComposing || event.keyCode === 229) return;
+    if (Boolean(event.ctrlKey || event.metaKey) !== withCommandKey || event.altKey || event.shiftKey) return;
+    event.preventDefault();
+    if (!event.repeat && !button.disabled) button.click();
+  });
+}
 export function action(id, handler) {
   const button = typeof id === "string" ? el(id) : id;
   button.addEventListener("click", async (event) => {
@@ -112,6 +123,7 @@ export const settingsDirty = () => dirty;
 let onUpdate = () => {};
 const promptDocs = new Map();
 const promptErrors = new Map();
+const savingKeys = new Set();
 
 function syncKeys(keys) {
   el("keys").replaceChildren();
@@ -136,12 +148,17 @@ function syncKeys(keys) {
     head.append(label, badge);
     input.placeholder = t("保存到项目 .env");
     button.type = "button";
+    button.id = "save-key-" + name;
+    button.disabled = savingKeys.has(name);
     button.textContent = t("保存");
     button.onclick = async () => {
+      if (savingKeys.has(name)) return;
       if (!input.value.trim()) {
         notify(t("请先填写密钥"));
         return;
       }
+      savingKeys.add(name);
+      button.disabled = true;
       try {
         await api("/api/key/" + name, { value: input.value }, "PUT");
         input.value = "";
@@ -149,9 +166,14 @@ function syncKeys(keys) {
         notify(t("凭据已保存"));
       } catch (e) {
         notify(e.message);
+      } finally {
+        savingKeys.delete(name);
+        // A config refresh can replace this key's button while the PUT is pending.
+        el(button.id).disabled = false;
       }
     };
     row.className = "keyline";
+    enterClicks(input, button);
     row.append(input, button);
     if (keys[name]) {
       const clear = document.createElement("button");
@@ -529,6 +551,8 @@ function bindAvatarControls() {
 }
 
 function bindServiceControls() {
+  enterClicks(el("obsPass"), el("setupObs"));
+  enterClicks(el("streamKey"), el("saveStream"));
   for (const [id, path] of [["Model", "/api/model"], ["Voice", "/api/voice"]]) {
     for (const [verb, method] of [["start", "POST"], ["stop", "DELETE"]]) {
       action(verb + id, async () => {

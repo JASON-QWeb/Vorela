@@ -217,7 +217,7 @@
 
                 <label class="sr" for="line">播出内容</label>
                 <div class="composer-input-wrap">
-                  <textarea id="line" rows="5" maxlength="1200" placeholder="输入要说的话"></textarea>
+                  <textarea id="line" rows="5" aria-describedby="charCount" placeholder="输入要说的话"></textarea>
                 </div>
 
                 <div class="row spread composer-actions">
@@ -276,8 +276,8 @@
                     <button id="importPlaylist">导入歌单</button>
                   </div>
                   <div class="tool-row">
-                    <button id="toggleBgm">开启 BGM</button>
-                    <button id="nextBgm">下一首</button>
+                    <button id="toggleBgm" disabled>开启 BGM</button>
+                    <button id="nextBgm" disabled>下一首</button>
                   </div>
                   <details id="musicAccount" class="sub-disclosure" hidden open>
                     <summary>账号 Cookie</summary>
@@ -326,7 +326,7 @@
                 <div class="tool-block">
                   <div class="tool-head">
                     <div class="tool-label">演唱曲库</div>
-                    <span id="trackCount" class="meta mono"></span>
+                    <span id="trackCount" class="meta mono" role="status"></span>
                   </div>
                   <div class="tool-row">
                     <label class="file-button">
@@ -339,6 +339,7 @@
                     </label>
                   </div>
                   <div class="tool-row">
+                    <input type="search" id="trackFilter" class="library-filter" aria-controls="tracks" placeholder="筛选演唱曲目" aria-label="筛选演唱曲目" />
                     <select id="tracks" aria-label="演唱曲库" class="track-select"></select>
                   </div>
                   <div id="trackImportStatus" class="meta" role="status" hidden></div>
@@ -347,10 +348,10 @@
                     <ul></ul>
                   </details>
                   <div class="tool-row">
-                    <button id="playTrack">演唱此首</button>
-                    <button id="previewTrack">试听</button>
-                    <button id="removeTrack">移除</button>
-                    <button id="clearTracks">清空</button>
+                    <button id="playTrack" disabled>演唱此首</button>
+                    <button id="previewTrack" disabled>试听</button>
+                    <button id="removeTrack" disabled>移除</button>
+                    <button id="clearTracks" disabled>清空</button>
                   </div>
                   <div class="mixer-row">
                     <label class="mixer-item">
@@ -367,7 +368,7 @@
                 <div class="tool-block">
                   <div class="tool-head">
                     <div class="tool-label">背景音乐</div>
-                    <span id="bgmCount" class="meta mono"></span>
+                    <span id="bgmCount" class="meta mono" role="status"></span>
                   </div>
                   <div class="tool-row">
                     <label class="file-button">
@@ -380,6 +381,7 @@
                     </label>
                   </div>
                   <div class="tool-row">
+                    <input type="search" id="bgmFilter" class="library-filter" aria-controls="bgmTracks" placeholder="筛选背景音乐" aria-label="筛选背景音乐" />
                     <select id="bgmTracks" aria-label="背景音乐列表" class="track-select"></select>
                   </div>
                   <div id="bgmImportStatus" class="meta" role="status" hidden></div>
@@ -388,9 +390,10 @@
                     <ul></ul>
                   </details>
                   <div class="tool-row">
-                    <button id="previewBgm">试听</button>
-                    <button id="removeBgm">移除</button>
-                    <button id="clearBgm">清空</button>
+                    <button id="playBgm" disabled>播放此首</button>
+                    <button id="previewBgm" disabled>试听</button>
+                    <button id="removeBgm" disabled>移除</button>
+                    <button id="clearBgm" disabled>清空</button>
                   </div>
                   <div class="mixer-row">
                     <label class="mixer-item">
