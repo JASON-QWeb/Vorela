@@ -57,14 +57,15 @@ export function notify(text) {
   }, 6500);
 }
 export function action(id, handler) {
-  el(id).addEventListener("click", async (event) => {
+  const button = typeof id === "string" ? el(id) : id;
+  button.addEventListener("click", async (event) => {
     event.preventDefault();
     const node = event.currentTarget;
     if (node.dataset.working) return;
     node.dataset.working = "1";
     node.setAttribute("aria-busy", "true");
     try {
-      await handler();
+      await handler(event);
     } catch (e) {
       notify(e.message);
     } finally {

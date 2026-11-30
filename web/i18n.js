@@ -32,7 +32,11 @@ function fill(template, args) {
 
 /** A string written in this console's scripts, in the interface language. */
 export function t(zh, ...args) {
-  return fill(lang === "en" ? (EN[zh] ?? zh) : zh, args);
+  return inLanguage(lang, zh, ...args);
+}
+
+export function inLanguage(language, zh, ...args) {
+  return fill(language === "en" ? (EN[zh] ?? zh) : zh, args);
 }
 
 // Templates with values, longest literal text first so specific ones win.

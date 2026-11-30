@@ -356,11 +356,11 @@ async fn auto_reply(
     }
 }
 
-pub async fn preview_reply(app: &App, text: String) -> Result<Bytes> {
+pub async fn preview_reply(app: &App, reply_draft: &Chat) -> Result<Bytes> {
     let cfg = app.config();
     let profile = app.prompts.active(&cfg.prompt_profile, cfg.is_english())?;
     let (audio, timing) =
-        match replies::Variants::default().chat(&profile, &text.into(), cfg.is_english()) {
+        match replies::Variants::default().chat(&profile, reply_draft, cfg.is_english()) {
             Decision::Skip => (
                 Bytes::new(),
                 ReplyMetrics {

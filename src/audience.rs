@@ -65,6 +65,16 @@ pub fn sanitize_author(author: &str, is_english_live: bool) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+pub fn operator_reply(text: String, viewer: Option<&str>, english: bool) -> Result<Chat> {
+    let name = viewer.unwrap_or_default().trim();
+    ensure!(name.chars().count() <= 80, "观众名称不能超过 80 字");
+    Ok(Chat {
+        text,
+        viewer: sanitize_author(name, english),
+        viewer_id: None,
+    })
+}
+
 fn platform_label(platform: Option<&str>, source: &str) -> Result<&'static str> {
     let raw = platform
         .map(str::trim)
@@ -111,6 +121,14 @@ fn format_gift_desc(gift_name: &str, count: u32, is_english: bool) -> String {
         }
     } else {
         gift_name.to_owned()
+    }
+}
+
+fn gift_message(name: &str, description: &str, text: &str) -> String {
+    if text.is_empty() || text == name {
+        description.to_owned()
+    } else {
+        format!("{description} · {text}")
     }
 }
 
@@ -253,12 +271,12 @@ fn receive_gift(app: &App, cfg: &Settings, plat: &str, input: &Incoming) {
     let gname = input.gift_name().unwrap_or(text);
     let gift_desc = format_gift_desc(gname, gift_count, cfg.is_english());
     let spoken_gift_desc = format_spoken_gift_desc(gname, u64::from(gift_count), cfg.is_english());
-    let detail = if !text.is_empty() && text != gname {
-        format!("{author} · {gift_desc} · {text}")
-    } else {
-        format!("{author} · {gift_desc}")
-    };
-    app.event(format!("{plat}·礼物"), detail);
+    app.audience_event(
+        format!("{plat}·礼物"),
+        author,
+        gift_message(gname, &gift_desc, text),
+        Some((gname, gift_count)),
+    );
     let _admission = crate::media::Media::lock(app);
     let phase = lock(&app.view).phase.clone();
     if matches!(phase.as_str(), "live" | "reconnecting") || app.is_dancing() {
@@ -336,7 +354,7 @@ fn receive_chat(
 ) -> Result<()> {
     let author = input.author.trim();
     let text = input.text.trim();
-    app.event(format!("{plat}·弹幕"), format!("{author} · {text}"));
+    app.audience_event(format!("{plat}·弹幕"), author, text.to_owned(), None);
     if live {
         let requested = if cfg.song_requests {
             text.strip_prefix("点歌")
@@ -556,33 +574,59 @@ mod tests {
         assert!(receive(&app, join_en, "local").unwrap());
         let events = lock(&app.view).events.clone();
         assert!(events.back().unwrap().text.contains("已跳过英文用户名"));
+        assert_eq!(
+            serde_json::json!(events.back()).as_object().unwrap().len(),
+            3
+        );
 
         let gift_tt = Incoming {
             id: "g1".into(),
             author: "Alice".into(),
             viewer_id: None,
-            text: String::new(),
+            text: "Encore · please".into(),
             gift: false,
             kind: Some("gift".into()),
             platform: Some("tiktok".into()),
-            gift_name: Some("Rose".into()),
+            gift_name: Some("Rose · Gold".into()),
             gift_count: Some(5),
         };
         assert!(receive(&app, gift_tt, "local").unwrap());
         let events = lock(&app.view).events.clone();
-        assert_eq!(events.back().unwrap().kind, "TikTok·礼物");
-        assert!(events.back().unwrap().text.contains("Rose×5"));
+        let gift = serde_json::json!(events.back());
+        assert_eq!(gift["kind"], "TikTok·礼物");
+        assert_eq!(gift["text"], "Alice · Rose · Gold×5 · Encore · please");
+        assert_eq!(gift["author"], "Alice");
+        assert_eq!(gift["raw_text"], "Rose · Gold×5 · Encore · please");
+        assert_eq!(gift["gift_name"], "Rose · Gold");
+        assert_eq!(gift["gift_count"], 5);
 
         // Legacy payload without kind/platform still works
         let legacy: Incoming =
             serde_json::from_str(r#"{"id":"l1","author":"小明","text":"晚上好","gift":false}"#)
                 .unwrap();
         assert!(receive(&app, legacy, "local").unwrap());
+        let chat = serde_json::json!(app.snapshot().events.back());
+        assert_eq!(chat["text"], "小明 · 晚上好");
+        assert_eq!(chat["author"], "小明");
+        assert_eq!(chat["raw_text"], "晚上好");
+        assert_ne!(chat["seq"], gift["seq"]);
+        assert!(chat.get("gift_name").is_none() && chat.get("gift_count").is_none());
         // Duplicate id is ignored
         let dup: Incoming =
             serde_json::from_str(r#"{"id":"l1","author":"小明","text":"晚上好","gift":false}"#)
                 .unwrap();
         assert!(!receive(&app, dup, "local").unwrap());
+
+        let legacy_gift = serde_json::from_value(serde_json::json!({
+            "id":"l2", "author":"小明", "text":"花 · 束", "gift":true
+        }))
+        .unwrap();
+        assert!(receive(&app, legacy_gift, "local").unwrap());
+        let gift = serde_json::json!(app.snapshot().events.back());
+        assert_eq!(gift["text"], "小明 · 花 · 束");
+        assert_eq!(gift["raw_text"], "花 · 束");
+        assert_eq!(gift["gift_name"], "花 · 束");
+        assert_eq!(gift["gift_count"], 1);
     }
 
     fn send_song_gifts(app: &App) {

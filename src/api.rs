@@ -1,4 +1,5 @@
 mod bgm_control;
+mod reply;
 use crate::{
     audience, audio,
     config::{self, Settings},
@@ -20,6 +21,8 @@ use bgm_control::{bgm_control, stage_bgm_next};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+const SPEECH_LIMIT: usize = 600;
 
 #[derive(Debug)]
 pub struct Problem(anyhow::Error);
@@ -117,7 +120,7 @@ pub fn routes() -> Router<App> {
         .route("/api/preview", post(preview))
         .route("/api/voice", get(voice).post(launch))
         .route("/api/model", get(model_status).post(model_start))
-        .route("/api/preview/reply", post(reply_preview))
+        .route("/api/preview/reply", post(reply::preview))
         .route("/api/access", get(access))
         .route("/api/frame/{client}/{id}", put(frame))
         .route("/api/monitor", get(monitor))
@@ -287,6 +290,7 @@ struct Act {
     kind: String,
     #[serde(default)]
     text: String,
+    viewer: Option<String>,
 }
 fn text(s: &str, max: usize) -> Result<String> {
     let v = s.trim();
@@ -298,8 +302,11 @@ fn text(s: &str, max: usize) -> Result<String> {
 }
 async fn command(State(app): S, Json(c): Json<Act>) -> Api<Json<Value>> {
     match c.kind.as_str() {
-        "say" => speech::enqueue(&app, Job::Speak(text(&c.text, 600)?))?,
-        "reply" => speech::enqueue(&app, Job::Reply(text(&c.text, 600)?.into()))?,
+        "say" => speech::enqueue(&app, Job::Speak(text(&c.text, SPEECH_LIMIT)?))?,
+        "reply" => speech::enqueue(
+            &app,
+            Job::Reply(reply::chat(&app, &c.text, c.viewer.as_deref())?),
+        )?,
         "action" => {
             let s = text(&c.text, 500)?;
             let run = app.active()?;
@@ -499,12 +506,6 @@ async fn model_start(State(app): S) -> Api<Json<Value>> {
         json!({"message":services::ModelService::Chat.launch(&app).await?}),
     ))
 }
-async fn reply_preview(State(app): S, Json(q): Json<Words>) -> Api<Response> {
-    let line = text(&q.text, 500)?;
-    let pcm = speech::preview_reply(&app, line).await?;
-    Ok(asset("audio/wav", audio::wav(&pcm)))
-}
-
 #[derive(Deserialize)]
 struct Obs {
     port: u16,
