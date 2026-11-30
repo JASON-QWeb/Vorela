@@ -1,7 +1,7 @@
 use crate::{
     audience,
     audio::checked,
-    config::{self, key, now},
+    config::{self, Settings, key, now},
     speech,
     state::{App, View, lock},
     vidu,
@@ -13,12 +13,15 @@ use std::{
     fs,
     io::Write,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize},
     },
     time::Duration,
 };
-use tokio::{sync::watch, time::sleep};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep, sleep_until},
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +33,7 @@ pub struct PendingGift {
 
 pub struct Run {
     journal_owner: uuid::Uuid,
+    stop_reason: OnceLock<StopReason>,
     pub stop: CancellationToken,
     pub epoch: watch::Sender<u64>,
     pub wire: wire::queue::Sender,
@@ -54,6 +58,14 @@ pub struct Receivers {
     pub wire: wire::queue::Receiver,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StopReason {
+    Operator,
+    TimeLimit(u32),
+    Shutdown,
+    Lifecycle,
+}
+
 impl Run {
     pub fn new() -> (Arc<Self>, Receivers) {
         let (wire, wire_rx) = wire::queue::channel();
@@ -61,6 +73,7 @@ impl Run {
         let (choreo, _) = watch::channel(false);
         let run = Arc::new(Self {
             journal_owner: uuid::Uuid::new_v4(),
+            stop_reason: OnceLock::new(),
             stop: CancellationToken::new(),
             epoch,
             wire,
@@ -82,6 +95,26 @@ impl Run {
         });
         (run, Receivers { wire: wire_rx })
     }
+
+    fn request_stop(&self, app: &App, reason: StopReason) {
+        // The winning caller records its reason before waking cancellation listeners.
+        self.stop_reason.get_or_init(|| {
+            let message = match reason {
+                StopReason::Operator => Some("操作员已请求结束连线".to_owned()),
+                StopReason::TimeLimit(minutes) => Some(format!(
+                    "已达到设定连线时限（{minutes} 分钟），正在自动结束会话"
+                )),
+                StopReason::Shutdown => Some("Vorela 正在退出".to_owned()),
+                StopReason::Lifecycle => None,
+            };
+            if let Some(message) = message {
+                app.phase("stopping", "正在结束云端会话");
+                app.event("连线", message);
+            }
+            self.stop.cancel();
+            reason
+        });
+    }
 }
 pub fn signal(app: &App, t: u8, p: Value) -> Result<()> {
     let r = app.active()?;
@@ -94,7 +127,16 @@ pub fn signal(app: &App, t: u8, p: Value) -> Result<()> {
         .context("信令队列已满或已关闭")?;
     Ok(())
 }
-fn reset_view(app: &App, keep_events: bool) {
+fn begin_run(app: &App, run: &Arc<Run>, cfg: &Settings, keep_events: bool) -> Result<Instant> {
+    let duration = Duration::from_secs(u64::from(cfg.max_minutes) * 60);
+    let started = now();
+    let deadline = Instant::now() + duration;
+    app.with_journal(|path| {
+        config::write_json(
+            path,
+            &json!({"started":started,"id":null,"owner":run.journal_owner}),
+        )
+    })?;
     let mut media = crate::media::Media::lock(app);
     lock(&app.seen).clear();
     lock(&app.screen).tone = None;
@@ -105,7 +147,10 @@ fn reset_view(app: &App, keep_events: bool) {
     *view = View {
         phase: "starting".into(),
         message: "正在创建云端会话".into(),
-        started: now(),
+        started,
+        limit_at: started + duration.as_millis() as u64,
+        estimate_cny_per_minute: Some(cfg.estimate_cny_per_minute),
+        douyin: std::mem::take(&mut view.douyin),
         events: std::mem::take(&mut view.events),
         events_seq: view.events_seq,
         bgm_playing: view.bgm_playing,
@@ -113,7 +158,9 @@ fn reset_view(app: &App, keep_events: bool) {
         ..View::default()
     };
     drop(view);
+    *lock(&app.run) = Some(run.clone());
     media.changed(&[crate::media::Part::Bgm]);
+    Ok(deadline)
 }
 
 async fn release_run(core: &App) {
@@ -128,6 +175,8 @@ async fn release_run(core: &App) {
     {
         let mut v = lock(&core.view);
         v.subtitle.clear();
+        v.limit_at = 0;
+        v.estimate_cny_per_minute = None;
         v.ended = now();
         v.pending = 0;
         v.choreo = false;
@@ -153,18 +202,8 @@ pub async fn start(app: &App, keep_events: bool) -> Result<()> {
     let body = vidu::create_body(app, &cfg).await?;
     let (run, rx) = Run::new();
     let mut supervisor = lock(&app.session_task);
-    {
-        let mut slot = lock(&app.run);
-        ensure!(!app.quit.is_cancelled(), "Vorela 正在退出");
-        app.with_journal(|path| {
-            config::write_json(
-                path,
-                &json!({"started":now(),"id":null,"owner":run.journal_owner}),
-            )
-        })?;
-        *slot = Some(run.clone());
-    }
-    reset_view(app, keep_events);
+    ensure!(!app.quit.is_cancelled(), "Vorela 正在退出");
+    let deadline = begin_run(app, &run, &cfg, keep_events)?;
     let core = app.clone();
     let active = run.clone();
     *supervisor = Some(tokio::spawn(async move {
@@ -172,12 +211,15 @@ pub async fn start(app: &App, keep_events: bool) -> Result<()> {
         workers.spawn(speech::worker(core.clone(), active.clone()));
         workers.spawn(crate::choreo::worker(core.clone(), active.clone()));
         workers.spawn(crate::director::worker(core.clone(), active.clone()));
-        let timer = active.stop.clone();
-        let limit = workers.spawn(async move {
-            sleep(Duration::from_secs(cfg.max_minutes as u64 * 60)).await;
-            timer.cancel();
-        });
-        if let Err(e) = lifecycle(&core, &active, &k, body, rx.wire).await {
+        workers.spawn(enforce_limit(
+            core.clone(),
+            active.clone(),
+            deadline,
+            cfg.max_minutes,
+        ));
+        let result = lifecycle(&core, &active, &k, body, rx.wire).await;
+        active.request_stop(&core, StopReason::Lifecycle);
+        if let Err(e) = result {
             let unresolved = core.dir.join("open-session.json").exists();
             core.phase(
                 if unresolved { "unconfirmed" } else { "error" },
@@ -185,12 +227,18 @@ pub async fn start(app: &App, keep_events: bool) -> Result<()> {
             );
             core.event("连线", e.to_string());
         }
-        active.stop.cancel();
-        limit.abort();
         while workers.join_next().await.is_some() {}
         release_run(&core).await;
     }));
     Ok(())
+}
+
+async fn enforce_limit(app: App, run: Arc<Run>, deadline: Instant, minutes: u32) {
+    tokio::select! {
+        biased;
+        _ = run.stop.cancelled() => (),
+        _ = sleep_until(deadline) => run.request_stop(&app, StopReason::TimeLimit(minutes)),
+    }
 }
 fn pending_journal<T>(
     app: &App,
@@ -236,16 +284,17 @@ async fn lifecycle(
     }
     let usable = created.rtc.is_some();
     lock(&app.screen).rtc = created.rtc;
-    let mut cause = String::new();
-    if usable && !r.stop.is_cancelled() {
-        let mut collector = tokio::task::JoinSet::new();
+    let mut collector = tokio::task::JoinSet::new();
+    let cause = if usable && !r.stop.is_cancelled() {
         collector.spawn(audience::youtube(app.clone(), r.stop.clone()));
-        cause = connected(app, r, &id, k, &mut rx).await;
-        collector.shutdown().await;
+        connected(app, r, &id, k, &mut rx).await
     } else if !usable {
-        cause = "未收到有效的腾讯 RTC 观看凭证".into();
-    }
-    r.stop.cancel();
+        "未收到有效的腾讯 RTC 观看凭证".into()
+    } else {
+        String::new()
+    };
+    r.request_stop(app, StopReason::Lifecycle);
+    collector.shutdown().await;
     lock(&app.screen).rtc = None;
     app.phase("stopping", "正在核对云端结束状态");
     if !cause.is_empty() {
@@ -366,27 +415,15 @@ pub async fn recover(app: &App, manual: bool) -> Result<()> {
 pub fn stop(app: &App) -> Result<()> {
     let _media = crate::media::Media::lock(app);
     let r = lock(&app.run).clone().context("当前没有云端会话")?;
-    app.phase("stopping", "正在结束云端会话");
-    r.stop.cancel();
+    let reason = if app.quit.is_cancelled() {
+        StopReason::Shutdown
+    } else {
+        StopReason::Operator
+    };
+    r.request_stop(app, reason);
     crate::dance::gifts::discard(app, &r, false);
     Ok(())
 }
 
 #[cfg(test)]
-mod view_tests {
-    #[test]
-    fn session_start_preserves_or_advances_the_event_sequence() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let app = crate::state::Inner::new(dir.path().into())?;
-        app.event("log", "before start");
-        super::reset_view(&app, true);
-        assert_eq!(app.snapshot().events.len(), 1);
-        assert_eq!(app.snapshot().events_seq, 1);
-        super::reset_view(&app, false);
-        assert!(app.snapshot().events.is_empty());
-        assert_eq!(app.snapshot().events_seq, 2);
-        app.event("log", "after start");
-        assert_eq!(app.snapshot().events_seq, 3);
-        Ok(())
-    }
-}
+mod tests;

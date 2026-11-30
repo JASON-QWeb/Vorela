@@ -1,5 +1,6 @@
 import { loadDances, paintDance } from "./studio-dance.js";
 import { monitorFrames } from "./studio-monitor.js";
+import { estimatedSpend, paintSession } from "./studio-session.js";
 import { setupOnlineBgm, paintOnlineBgm, loadBgm as loadBgmList } from "./online-bgm.js";
 import { t, tr, lang, setLang } from "./i18n.js";
 import {
@@ -192,14 +193,6 @@ function paintMetrics(v) {
       m.output_height +
       (m.output_fps != null ? " · " + m.output_fps.toFixed(1) + " fps" : "")
     : "—";
-  el("bill").textContent =
-    m.credits != null
-      ? t("{0} 积分", m.credits)
-      : m.billed_seconds != null
-        ? t("{0} 秒", m.billed_seconds)
-        : v.phase === "ended"
-          ? t("平台未回传金额")
-          : "—";
 }
 
 function bgmLabel(v) {
@@ -264,6 +257,7 @@ function paint(v) {
     }
   }
   paintMetrics(v);
+  paintSession(v, configuration, busy());
   el("recovery").hidden = v.phase !== "unconfirmed";
   el("recordRow").hidden = !(v.phase === "ended" && configuration?.settings.recording);
   paintEvents(v);
@@ -320,16 +314,18 @@ setupConfig(() => {
 action("chooseRole", () => tab("config"));
 
 action("start", async () => {
-  if (!configuration.keys.vidu || (!configuration.avatar && !configuration.settings.avatar_id)) {
+  const saved = await api("/api/config");
+  if (!saved.keys.vidu || (!saved.avatar && !saved.settings.avatar_id)) {
     tab("config");
     notify(t("开播需填写 Vidu 密钥，并上传角色图或填写形象 ID"));
     return;
   }
-  const min = configuration.settings.max_minutes;
+  const min = saved.settings.max_minutes;
+  const estimate = estimatedSpend(min, saved.settings.estimate_cny_per_minute);
   if (
     !(await confirmAction(
       t("开始云端连线"),
-      t("当前时限 {0} 分钟。按组件版公开价折合约 ¥{1}，实际结算以 Vidu 为准。", min, (min * 1.875).toFixed(2)),
+      t("当前时限 {0} 分钟，估算费用{1}。实际结算以 Vidu 为准。", min, estimate),
       t("开始连线"),
     ))
   )

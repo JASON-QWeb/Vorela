@@ -452,7 +452,6 @@ async fn listen(app: &App, video: &str, credential: &str) -> Result<()> {
         .pointer("/items/0/liveStreamingDetails/activeLiveChatId")
         .and_then(Value::as_str)
         .context("该视频未开放实时聊天或尚未开播")?;
-    lock(&app.view).input = "YouTube 已连接".into();
     let mut cursor = String::new();
     let mut fails = 0;
     loop {
@@ -466,11 +465,15 @@ async fn listen(app: &App, video: &str, credential: &str) -> Result<()> {
         }
         let page = match fetch(app, "liveChat/messages", &query, credential).await {
             Ok(v) => {
+                if cursor.is_empty() || fails > 0 {
+                    lock(&app.view).input = "YouTube 已连接".into();
+                }
                 fails = 0;
                 v
             }
             Err(e) if fails < 3 => {
                 fails += 1;
+                lock(&app.view).input = "YouTube 弹幕重连中".into();
                 app.event("弹幕", format!("{e}，稍后重试"));
                 tokio::time::sleep(Duration::from_secs(5 * fails)).await;
                 continue;
@@ -500,32 +503,87 @@ async fn listen(app: &App, video: &str, credential: &str) -> Result<()> {
     }
     Ok(())
 }
-pub async fn youtube(app: App, stop: CancellationToken) {
-    let c = app.config();
-    if c.live_platform != "youtube" || c.youtube_video.is_empty() {
-        return;
+
+struct YoutubeInput<'a>(&'a App);
+
+impl Drop for YoutubeInput<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.view).input.clear();
     }
-    let work = async {
-        let k = key("youtube")?.context("请配置 YouTube Data API 密钥")?;
-        listen(&app, &c.youtube_video, &k).await
-    };
+}
+
+async fn track_youtube(
+    app: &App,
+    stop: CancellationToken,
+    listen: impl Future<Output = Result<()>>,
+) {
+    // JoinSet teardown can abort the collector while its HTTP request is pending.
+    let _input = YoutubeInput(app);
+    lock(&app.view).input = "YouTube 弹幕连接中".into();
     tokio::select! {
+        biased;
         _ = stop.cancelled() => (),
-        result = work => {
+        result = listen => {
             let msg = match result {
                 Ok(()) => "YouTube 聊天已结束".into(),
                 Err(e) => e.to_string(),
             };
             lock(&app.view).input = msg.clone();
             app.event("弹幕", msg);
+            stop.cancelled().await;
         }
     }
+}
+
+pub async fn youtube(app: App, stop: CancellationToken) {
+    let c = app.config();
+    if c.live_platform != "youtube" || c.youtube_video.is_empty() {
+        return;
+    }
+    track_youtube(&app, stop, async {
+        let k = key("youtube")?.context("请配置 YouTube Data API 密钥")?;
+        listen(&app, &c.youtube_video, &k).await
+    })
+    .await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::Inner;
+
+    #[tokio::test]
+    async fn youtube_readiness_clears_on_stop_and_task_abort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Inner::new(dir.path().into())?;
+        for abort in [false, true] {
+            let stop = CancellationToken::new();
+            let (entered, connected) = tokio::sync::oneshot::channel();
+            let worker = tokio::spawn({
+                let app = app.clone();
+                let token = stop.clone();
+                async move {
+                    track_youtube(&app, token, async {
+                        lock(&app.view).input = "YouTube 已连接".into();
+                        entered.send(()).unwrap();
+                        std::future::pending().await
+                    })
+                    .await;
+                }
+            });
+            connected.await?;
+            assert_eq!(app.snapshot().input, "YouTube 已连接");
+            if abort {
+                worker.abort();
+                assert!(worker.await.unwrap_err().is_cancelled());
+            } else {
+                stop.cancel();
+                worker.await?;
+            }
+            assert!(app.snapshot().input.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn skips_english_usernames_only_in_chinese_mode() {

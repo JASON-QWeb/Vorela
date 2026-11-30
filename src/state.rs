@@ -57,6 +57,8 @@ pub struct View {
     pub message: String,
     pub live_id: String,
     pub started: u64,
+    pub limit_at: u64,
+    pub estimate_cny_per_minute: Option<f64>,
     pub ended: u64,
     pub subtitle: String,
     pub subtitle_until: u64,
