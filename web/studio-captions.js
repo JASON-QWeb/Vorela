@@ -4,6 +4,7 @@ export class CaptionPreference {
   constructor({ write, syncForm, unsaved, conflict, delay, retryable }) {
     Object.assign(this, { write, syncForm, unsaved, conflict, delay, retryable });
     this.version = 0;
+    this.error = null;
     this.retiredBoots = new Set();
   }
 
@@ -55,8 +56,10 @@ export class CaptionPreference {
     };
   }
 
-  async send(edit) {
-    for (let attempt = 0; this.edit === edit; attempt++) {
+  async drain() {
+    let failures = 0;
+    while (this.edit && !this.error) {
+      const edit = this.edit;
       const body = { subtitles: edit.value };
       if (edit.base) Object.assign(body, { subtitle_revision: edit.base, edit_id: edit.id });
       edit.sent = true;
@@ -66,26 +69,24 @@ export class CaptionPreference {
         else this.known = { value: edit.value }; // Older servers acknowledge with just {ok:true}.
         if (this.edit === edit) this.edit = null;
         this.setError(null);
-        return;
+        failures = 0;
       } catch (error) {
+        failures++;
         if (error.status === 409 && error.data?.subtitle_revision) {
           const { subtitles, subtitle_revision } = error.data;
           this.observe(subtitles, subtitle_revision);
           if (!this.edit) this.syncForm({ subtitles: this.known.value });
-          if (this.edit === edit && edit.base !== body.subtitle_revision && attempt < 2) continue;
+          if (this.edit === edit && edit.base !== body.subtitle_revision && failures < 3) continue;
         }
-        if (this.edit !== edit) return;
-        if (!this.retryable(error) || attempt === 2) {
-          this.setError(error);
-          return;
+        if (!this.edit) break;
+        if (this.retryable(error) && failures < 3) {
+          if (this.edit === edit) await this.delay(250 * 2 ** (failures - 1));
+          continue;
         }
-        await this.delay(250 * 2 ** attempt);
+        if (this.edit === edit) this.setError(error);
+        failures = 0;
       }
     }
-  }
-
-  async drain() {
-    while (this.edit && !this.error) await this.send(this.edit);
     return this.error;
   }
 

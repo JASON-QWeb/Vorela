@@ -107,6 +107,20 @@ test("a newer local click survives its own predecessor's lost response", async (
   assert.equal(a.saver.hasPending(), false);
 });
 
+test("a caption changed during backoff shares the three-attempt budget with its pending debounce", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const failure = Object.assign(Error("Unavailable"), { status: 503 });
+  const a = consoleFor(preference(), { write() { throw failure; },
+    delay: ms => new Promise(resolve => setTimeout(resolve, ms)) });
+  async function advance(ms) { t.mock.timers.tick(ms); await turn(); }
+  a.saver.push({ subtitles: true });
+  await advance(180);
+  a.saver.push({ subtitles: false });
+  for (const ms of [180, 70, 500, 1000]) await advance(ms);
+  assert.deepEqual(a.requests.map(r => r.body.subtitles), [true, false, false]);
+  assert.deepEqual(a.errors, [failure]);
+});
+
 test("caption Off and its retry reach the server while another live control write is stalled", async t => {
   const timers = new Map();
   t.mock.method(globalThis, "setTimeout", (fn, ms) => { timers.set(fn, ms); return fn; });

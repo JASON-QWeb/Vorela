@@ -96,6 +96,7 @@ const displayedValue = field => field.type === "checkbox" ? field.checked : Stri
 function fillSettings(fields, submitted) {
   const form = el("settings");
   for (const [key, value] of Object.entries(fields)) {
+    if (key === "revision") continue;
     const field = form.elements.namedItem(key);
     if (field?.name !== key) continue;
     const draft = submitted?.has(key) && !liveAudio.supports(key) && displayedValue(field) !== submitted.get(key);
@@ -268,7 +269,6 @@ function captureForm(form) {
 export async function loadConfig(submitted) {
   const overlay = liveAudio.overlay();
   const d = await api("/api/config");
-  delete d.settings.revision;
   Object.assign(d.settings, overlay(d.settings, d.subtitle_revision));
   const profileChanged = d.settings.prompt_profile !== configuration?.settings.prompt_profile;
   configuration = d;

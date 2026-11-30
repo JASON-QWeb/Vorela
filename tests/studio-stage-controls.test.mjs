@@ -171,7 +171,8 @@ test("desk and settings bind live captions, pose reset and the configured action
 
   await t.test("a save retains a later action-list draft and a caption click, and excludes API metadata", async () => {
     const settings = await import("../web/settings.js");
-    assert.equal(settings.configuration.settings.revision, undefined);
+    assert.equal(settings.configuration.settings.revision.boot, "test");
+    el("revision").value = "form input cannot change API metadata";
     state.phase = "ended";
     delayed.patch = Promise.withResolvers();
     delayed.patchStarted = Promise.withResolvers();
