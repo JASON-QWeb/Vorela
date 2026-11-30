@@ -59,7 +59,7 @@ export function liveAudioSaver({ write, syncForm, unsaved, delay = ms => new Pro
   }
   function schedule() {
     clearTimeout(timer);
-    timer = setTimeout(() => serialize(flush), 180);
+    timer = setTimeout(() => serialize(() => flush()), 180);
   }
   function dirtyFields() {
     const rejected = {};

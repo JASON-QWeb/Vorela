@@ -89,16 +89,26 @@ export function confirmAction(title, desc, verb) {
   });
 }
 export let configuration;
+const formBaseline = new Map();
+function displayedValue(field) {
+  return field.type === "checkbox" ? field.checked : String(field.value);
+}
+function fillSettings(fields) {
+  const form = el("settings");
+  for (const [key, value] of Object.entries(fields)) {
+    const field = form.elements.namedItem(key);
+    if (field?.name !== key) continue;
+    if (field.type === "checkbox") field.checked = value;
+    else field.value = Array.isArray(value) ? value.join("\n") : value;
+    // Browsers normalize some assignments, including CRLF in a textarea.
+    formBaseline.set(key, displayedValue(field));
+  }
+}
 const liveAudio = liveAudioSaver({
   write: (patch, path) => api(path, patch, "POST", AbortSignal.timeout(8000)),
   syncForm(patch) {
     if (configuration) Object.assign(configuration.settings, patch);
-    for (const [key, value] of Object.entries(patch)) {
-      const field = el("settings").elements.namedItem(key);
-      if (!field) continue;
-      if (field.type === "checkbox") field.checked = value;
-      else field.value = value;
-    }
+    fillSettings(patch);
     onLiveUpdate();
   },
   unsaved(error) {
@@ -236,14 +246,8 @@ export async function loadConfig() {
   const profileChanged = d.settings.prompt_profile !== configuration?.settings.prompt_profile;
   configuration = d;
   dirty = false;
-  const form = el("settings");
-  for (const [k, v] of Object.entries(d.settings)) {
-    const input = form.elements.namedItem(k);
-    if (!input) continue;
-    if (input.type === "checkbox") input.checked = v;
-    else if (Array.isArray(v)) input.value = v.join("\n");
-    else input.value = v;
-  }
+  formBaseline.clear();
+  fillSettings(d.settings);
   syncLanguageUI(d.settings.live_language || "zh");
   syncPlatformUI(d.settings.live_platform);
   if (profileChanged) {
@@ -432,17 +436,13 @@ export async function obsApp() {
 
 function editedSettings(form, settings) {
   const changes = {};
-  for (const [key, original] of Object.entries(settings)) {
+  for (const [key, baseline] of formBaseline) {
     const field = form.elements.namedItem(key);
     if (!field) continue;
-    if (field.type === "checkbox") {
-      if (field.checked !== original) changes[key] = field.checked;
-      continue;
-    }
-    const value = String(field.value);
-    const displayed = Array.isArray(original) ? original.join("\n") : String(original);
-    if (value === displayed) continue;
-    if (Array.isArray(original)) changes[key] = value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const value = displayedValue(field);
+    if (value === baseline) continue;
+    if (field.type === "checkbox") changes[key] = value;
+    else if (Array.isArray(settings[key])) changes[key] = value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     else changes[key] = field.type === "number" ? Number(value) : value.trim();
   }
   return changes;

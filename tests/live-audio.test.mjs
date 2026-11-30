@@ -6,6 +6,7 @@ import vm from "node:vm";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const deskHtml = await readFile(new URL("../web/index.html", import.meta.url), "utf8");
+const settingsHtml = await readFile(new URL("../web/settings.html", import.meta.url), "utf8");
 function mixer(write) {
   const form = {}, errors = [], delays = [];
   const audio = liveAudioSaver({ write, syncForm: patch => Object.assign(form, patch),
@@ -48,6 +49,44 @@ test("retry budget is bounded, an unsaved patch remains visible and the next ful
   assert.deepEqual(saved, { bgm_volume: 19, max_minutes: 90 });
   assert.equal(errors.at(-1), null);
   assert.deepEqual(audio.overlay()(), {});
+});
+
+test("re-toggling during a 503 backoff shares the three attempts with the queued debounce", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const failure = Object.assign(new Error("Unavailable"), { status: 503 });
+  const writes = [], errors = [];
+  let offline = true;
+  const audio = liveAudioSaver({
+    async write(patch, path) {
+      assert.equal(path, "/api/live-controls");
+      writes.push({ ...patch });
+      if (offline) throw failure;
+    },
+    syncForm() {}, unsaved: error => errors.push(error),
+  });
+  async function tick(ms) {
+    t.mock.timers.tick(ms);
+    await turn();
+  }
+  audio.push({ auto_sing: false });
+  await tick(180);
+  assert.deepEqual(writes, [{ auto_sing: false }]);
+  audio.push({ auto_sing: true });
+  await tick(180); // the second debounce queues behind the first backoff
+  await tick(70);
+  await tick(500);
+  await tick(250);
+  await tick(500);
+  assert.deepEqual(writes, [{ auto_sing: false }, { auto_sing: true }, { auto_sing: true }]);
+  assert.deepEqual(errors, [failure]);
+  assert.deepEqual(audio.overlay()(), { auto_sing: true });
+
+  offline = false;
+  await audio.flush();
+  assert.equal(writes.length, 4);
+  assert.deepEqual(writes.at(-1), { auto_sing: true });
+  assert.deepEqual(audio.overlay()(), {});
+  assert.equal(errors.at(-1), null);
 });
 
 test("a form save waits for the live write and a later slider edit survives its reload", async () => {
@@ -103,7 +142,7 @@ test("a non-retryable HTTP rejection remains unsaved without automatic retries",
   assert.deepEqual(audio.overlay()(), { bgm_volume: 25 });
 });
 
-async function settingsPage(settings = { song_volume: 95, song_sync_offset_ms: 800, bgm_volume: 25, max_minutes: 60 }) {
+async function settingsPage(settings = { song_volume: 95, song_sync_offset_ms: 800, bgm_volume: 25, max_minutes: 60 }, metadata = {}) {
   const nodes = new Map(), writes = [];
   const field = () => ({
     value: "", type: "number", dataset: {}, validity: { valid: true }, classList: { toggle() {} },
@@ -114,7 +153,11 @@ async function settingsPage(settings = { song_volume: 95, song_sync_offset_ms: 8
     if (!nodes.has(id)) nodes.set(id, field());
     return nodes.get(id);
   }
-  node("settings").elements = { namedItem: node };
+  const fields = new Map();
+  for (const [, name] of settingsHtml.matchAll(/\bname="([^"]+)"/g)) {
+    fields.set(name, Object.assign(node(name), { name }));
+  }
+  node("settings").elements = { namedItem: name => fields.get(name) ?? null };
   const controls = {};
   for (const [, key] of deskHtml.matchAll(/data-live-control="([^"]+)"/g)) {
     const button = field();
@@ -123,7 +166,14 @@ async function settingsPage(settings = { song_volume: 95, song_sync_offset_ms: 8
     Object.assign(node(key), { name: key, type: "checkbox" });
   }
   Object.assign(node("audience_mode"), { name: "audience_mode", type: "select-one" });
-  const network = { get: () => ({ settings: { ...settings }, keys: {} }), patch: () => ({}) };
+  const transcript = node("reference_text");
+  transcript.type = "textarea";
+  let transcriptValue = "";
+  Object.defineProperty(transcript, "value", {
+    get: () => transcriptValue,
+    set: value => { transcriptValue = String(value).replace(/\r\n?/g, "\n"); },
+  });
+  const network = { get: () => ({ ...metadata, settings: { ...settings }, keys: {} }), patch: () => ({}) };
   const ctx = vm.createContext({
     document: { getElementById: node, querySelectorAll: selector => selector === "[data-live-control]" ? Object.values(controls) : [], createElement: field },
     location: { hash: "" }, sessionStorage: { getItem() {} }, liveAudioSaver,
@@ -221,6 +271,25 @@ test("live rules sync in both views and an older window saves only its edited fi
   assert.deepEqual(older.writes, [{ max_minutes: 75 }]);
   assert.equal(older.node("liveAudienceMode").value, "read");
   assert.equal(older.controls.auto_thank_gifts["aria-pressed"], "false");
+});
+
+test("a stale settings tab omits an untouched transcript normalized by its textarea", async () => {
+  const revision = { boot: "test-instance", seq: 1 };
+  const settings = { reference_text: "First line\r\nSecond line", max_minutes: 30, revision };
+  const metadata = { subtitle_revision: revision };
+  const host = await settingsPage(settings, metadata), older = await settingsPage(settings, metadata);
+  assert.equal(older.node("reference_text").value, "First line\nSecond line");
+  host.node("reference_text").value = "Updated transcript";
+  await host.save();
+  assert.deepEqual(host.writes, [{ reference_text: "Updated transcript" }]);
+  settings.revision = { ...revision, seq: 2 };
+
+  older.node("max_minutes").value = "75";
+  await older.save();
+  assert.deepEqual(older.writes, [{ max_minutes: 75 }]);
+  assert.equal(settings.reference_text, "Updated transcript");
+  assert.equal(older.node("reference_text").value, settings.reference_text);
+  assert.deepEqual(older.api.settings().revision, settings.revision);
 });
 
 test("a rejected automation edit stays unsaved while the audio route succeeds", async () => {

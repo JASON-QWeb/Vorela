@@ -255,7 +255,7 @@ async fn sing_outro(
     run: &Run,
     epoch: u64,
     title: &str,
-    gifts: &[crate::session::PendingGift],
+    mut gifts: &[crate::session::PendingGift],
 ) -> Result<()> {
     use crate::audience::{GiftPolicy, gift_policy, read_gift};
 
@@ -272,28 +272,30 @@ async fn sing_outro(
         epoch,
         at: &mut at,
     };
-    let policy = gift_policy(&cfg);
-    if policy == GiftPolicy::Read && !gifts.is_empty() {
-        for (i, gift) in gifts.iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(Duration::from_secs(cfg.utterance_gap.into())).await;
-                if gift_policy(&app.config()) != GiftPolicy::Read {
-                    break;
-                }
-            }
-            let line = read_gift(
-                cfg.is_english(),
-                gift.author.as_deref(),
-                &gift.gift_name,
-                gift.count,
-            );
-            match playback.speak(line.clone()).await {
-                Ok(_) => app.event("礼物朗读", line),
-                Err(e) if current_run(app, run, epoch) => app.event("播出错误", e.to_string()),
-                Err(e) => return Err(e),
-            }
+    let mut policy = gift_policy(&cfg);
+    while policy == GiftPolicy::Read
+        && let Some((gift, rest)) = gifts.split_first()
+    {
+        let line = read_gift(
+            cfg.is_english(),
+            gift.author.as_deref(),
+            &gift.gift_name,
+            gift.count,
+        );
+        match playback.speak(line.clone()).await {
+            Ok(_) => app.event("礼物朗读", line),
+            Err(e) if current_run(app, run, epoch) => app.event("播出错误", e.to_string()),
+            Err(e) => return Err(e),
         }
-        return Ok(());
+        gifts = rest;
+        if gifts.is_empty() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(cfg.utterance_gap.into())).await;
+        policy = gift_policy(&app.config());
+        if policy == GiftPolicy::Ignore {
+            return Ok(());
+        }
     }
     let (scene, label, summary) = if policy == GiftPolicy::Thank && !gifts.is_empty() {
         (
@@ -325,6 +327,78 @@ mod tests {
     use crate::{audience, state::Inner};
     use axum::{Json, Router, http::StatusCode, routing::post};
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn enabling_thanks_during_gift_readout_settles_only_the_unread_gifts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Inner::new(dir.path().into())?;
+        let (run, mut rx) = Run::new();
+        *lock(&app.run) = Some(run.clone());
+        app.phase("live", "");
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let wav = || audio::wav(&[1; audio::FRAME]);
+        let routes = crate::api::routes()
+            .route("/tts", post(async move || wav()))
+            .with_state(app.clone());
+        let service = tokio::spawn(axum::serve(listener, routes).into_future());
+        app.set_config(Settings {
+            tts_endpoint: format!("{base}/tts"),
+            live_language: "en".into(),
+            song_audio_mode: "vidu".into(),
+            utterance_gap: 1,
+            ..app.config()
+        });
+        let toggle = |thanks: bool| {
+            app.http
+                .post(format!("{base}/api/live-controls"))
+                .json(&json!({"auto_thank_gifts":thanks, "audience_mode":"read"}))
+                .send()
+        };
+        let track = crate::library::add(&app, "Song", None, &wav()).await?;
+        let mut at = Some(now());
+        let playback = play_track(&app, &run, 0, &mut at, track.id);
+        tokio::pin!(playback);
+        let mut current_line = String::new();
+        let mut spoken = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                Some(packet) = rx.wire.recv() => match packet.cmd {
+                    Command::Line(line, _) => current_line = line,
+                    // Both the track and each TTS response contain exactly one PCM frame.
+                    Command::Audio(_) if current_line.is_empty() => {
+                        for (author, name, count) in [("Lee", "Rose", 3), ("Sam", "Star", 2)] {
+                            let gift = json!({"id":author, "kind":"gift", "author":author, "gift_name":name, "gift_count":count});
+                            assert!(audience::receive(&app, serde_json::from_value(gift)?, "local")?);
+                        }
+                        assert_eq!(lock(&run.song_gifts).len(), 2);
+                        toggle(false).await?.error_for_status()?;
+                    }
+                    Command::Audio(_) if !run.singing.load(Ordering::SeqCst) => {
+                        spoken.push(current_line.clone());
+                        if spoken.len() == 1 {
+                            toggle(true).await?.error_for_status()?;
+                        }
+                    }
+                    _ => (),
+                },
+                result = &mut playback => { result?; break; }
+            }
+        }
+        service.abort();
+        assert_eq!(spoken.len(), 2, "{spoken:?}");
+        assert_eq!(spoken[0], audience::read_gift(true, Some("Lee"), "Rose", 3));
+        assert!(spoken[1].contains("Sam for 2 Star") && !spoken[1].contains("Lee"));
+        assert!(
+            lock(&app.view)
+                .events
+                .iter()
+                .any(|e| e.kind == "唱完谢礼" && e.text == spoken[1])
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn song_gifts_follow_policy_at_admission_and_after_the_outro_gap() -> Result<()> {
