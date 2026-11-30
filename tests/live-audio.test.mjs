@@ -55,9 +55,10 @@ test("re-toggling during a 503 backoff shares the three attempts with the queued
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const failure = Object.assign(new Error("Unavailable"), { status: 503 });
   const writes = [], errors = [];
-  let offline = true;
+  let offline = true, audioWrites = 0;
   const audio = liveAudioSaver({
     async write(patch, path) {
+      if (path === "/api/audio-live") { audioWrites++; return; }
       assert.equal(path, "/api/live-controls");
       writes.push({ ...patch });
       if (offline) throw failure;
@@ -71,14 +72,15 @@ test("re-toggling during a 503 backoff shares the three attempts with the queued
   audio.push({ auto_sing: false });
   await tick(180);
   assert.deepEqual(writes, [{ auto_sing: false }]);
-  audio.push({ auto_sing: true });
+  audio.push({ auto_sing: true, bgm_volume: 19 });
   await tick(180); // the second debounce queues behind the first backoff
   await tick(70);
   await tick(500);
   await tick(250);
   await tick(500);
   assert.deepEqual(writes, [{ auto_sing: false }, { auto_sing: true }, { auto_sing: true }]);
-  assert.deepEqual(errors, [failure]);
+  assert.equal(audioWrites, 1);
+  assert.equal(errors.at(-1), failure);
   assert.deepEqual(audio.overlay()(), { auto_sing: true });
 
   offline = false;

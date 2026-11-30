@@ -34,10 +34,11 @@ async function writeRoute(edits, path, write, delay) {
 
 async function flushRoutes(edits, write, delay, unsaved, explicit) {
   const keys = Object.keys(edits.pending);
+  const editedRoutes = new Set(keys.map(key => routes.get(key)));
   const corrected = new Set(keys.filter(key => edits.failed.has(key)).map(key => routes.get(key)));
   for (const [key, { value, error }] of edits.failed) {
     // A validation failure needs a correction to its group. Transient failures can be retried on the next edit.
-    if (corrected.has(routes.get(key)) || (retryable(error) && (explicit || keys.length))) {
+    if (corrected.has(routes.get(key)) || (retryable(error) && (explicit || editedRoutes.has(routes.get(key))))) {
       edits.pending[key] ??= value;
     }
   }
