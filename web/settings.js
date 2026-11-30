@@ -104,14 +104,19 @@ export function confirmAction(title, desc, verb) {
 export let configuration;
 export let deskBoot;
 const retiredBoots = new Set();
-let configRequests = 0, lastFormLoad = 0, latestConfig;
+const observedControls = new Map();
+let readSequence = 0, lastFormLoad = 0, latestConfig;
 
 // Config and status may be in flight across the same restart.
 export function acceptDeskBoot(startedOn, boot) {
-  if (!boot || boot === deskBoot) return true;
+  if (!boot) return startedOn === deskBoot;
+  if (boot === deskBoot) return true;
   if (retiredBoots.has(boot) || startedOn !== deskBoot) return false;
   if (deskBoot) retiredBoots.add(deskBoot);
   deskBoot = boot;
+  observedControls.clear();
+  latestConfig = undefined;
+  lastFormLoad = 0;
   return true;
 }
 
@@ -177,15 +182,47 @@ export function pushLiveAudio(patch) {
   for (const key of Object.keys(patch)) liveInputDrafts.delete(key);
   liveAudio.push(patch);
 }
+function settingsReader(request) {
+  const startedOn = deskBoot, initialOverlay = liveAudio.overlay();
+  return (values, revision, subtitleRevision, controlsOnly) => {
+    // A restarted service inherits only edits that are still pending here.
+    const overlay = startedOn && startedOn !== deskBoot ? liveAudio.overlay() : initialOverlay;
+    const local = overlay(values, subtitleRevision);
+    const fields = controlsOnly ? {} : { ...values, ...local };
+    const seq = revision?.boot === deskBoot && Number.isSafeInteger(revision?.seq) ? revision.seq : undefined;
+    for (const [key, value] of Object.entries(values)) {
+      if (!liveAudio.isLiveControl(key)) continue;
+      const seen = observedControls.get(key) ?? { request: 0 };
+      const laterRead = request >= seen.request;
+      const versionsDiffer = seq !== undefined && seen.seq !== undefined && seq !== seen.seq;
+      // The version orders saved values. Legacy responses use request order.
+      if (versionsDiffer ? seq > seen.seq : laterRead) Object.assign(seen, { seq, value });
+      // A read begun after a local write settled no longer needs that write's draft.
+      if (laterRead) Object.assign(seen, { request, overlay });
+      observedControls.set(key, seen);
+    }
+    for (const [key, seen] of observedControls) {
+      if (controlsOnly && !Object.hasOwn(values, key)) continue;
+      const drafts = seen.request === request ? local : seen.overlay();
+      const caption = key === "subtitles" && subtitleRevision ? local.subtitles : undefined;
+      fields[key] = caption ?? drafts[key] ?? seen.value;
+    }
+    return fields;
+  };
+}
+
+function applyReadControls(fields) {
+  if (!configuration) return;
+  const changes = Object.entries(fields).filter(([key, value]) => value !== configuration.settings[key]);
+  if (changes.length) syncLiveForm(Object.fromEntries(changes));
+}
+
 export function readLiveControls() {
-  const overlay = liveAudio.overlay();
-  return (values, revision) => {
-    if (!configuration || !values) return;
-    const local = overlay(values, revision);
-    const changes = Object.keys(values).filter(key => key === "subtitles" || !(key in local))
-      .map(key => [key, local[key] ?? values[key]])
-      .filter(([key, value]) => value !== configuration.settings[key]);
-    if (changes.length) syncLiveForm(Object.fromEntries(changes));
+  const read = settingsReader(++readSequence);
+  return (status) => {
+    if (status.live_controls) {
+      applyReadControls(read(status.live_controls, status.settings_revision, status.subtitle_revision, true));
+    }
   };
 }
 let dirty = false;
@@ -335,9 +372,10 @@ function captureForm(form) {
 }
 
 export async function loadConfig({ keysOnly = false, submitted } = {}) {
-  const request = ++configRequests, startedOn = deskBoot;
-  const overlay = liveAudio.overlay();
+  const request = ++readSequence, startedOn = deskBoot;
+  const read = settingsReader(request);
   const response = await api("/api/config");
+  response.boot_id ??= response.settings.revision?.boot ?? response.subtitle_revision?.boot;
   if (!acceptDeskBoot(startedOn, response.boot_id)) {
     // On first load a different boot may have answered the other request first.
     if (startedOn !== deskBoot && (!retiredBoots.has(response.boot_id) || configuration?.boot_id !== deskBoot)) {
@@ -345,15 +383,19 @@ export async function loadConfig({ keysOnly = false, submitted } = {}) {
     }
     return configuration;
   }
-  const d = newestConfig(response, request);
+  const snapshot = newestConfig(response, request);
   // A pending form load can use a newer key refresh's full snapshot once.
-  if (d !== response && (keysOnly || request < lastFormLoad || d === configuration)) return configuration;
-  if (keysOnly && configuration) {
-    applyKeys(d);
+  if (snapshot !== response && (keysOnly || request < lastFormLoad || latestConfig.formApplied)) return configuration;
+  const controlsOnly = keysOnly && !!configuration;
+  const fields = read(snapshot.settings, snapshot.settings.revision, snapshot.subtitle_revision, controlsOnly);
+  if (controlsOnly) {
+    applyReadControls(fields);
+    applyKeys(snapshot);
     return configuration;
   }
+  latestConfig.formApplied = true;
   lastFormLoad = Math.max(lastFormLoad, request);
-  Object.assign(d.settings, overlay(d.settings, d.subtitle_revision));
+  const d = { ...snapshot, settings: fields };
   const profileChanged = d.settings.prompt_profile !== configuration?.settings.prompt_profile;
   configuration = d;
   dirty = false;

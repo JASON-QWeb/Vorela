@@ -144,7 +144,8 @@ test("a non-retryable HTTP rejection remains unsaved without automatic retries",
   assert.deepEqual(audio.overlay()(), { bgm_volume: 25 });
 });
 
-async function settingsPage(settings = { song_volume: 95, song_sync_offset_ms: 800, bgm_volume: 25, max_minutes: 60 }, metadata = {}) {
+async function settingsPage(settings = { song_volume: 95, song_sync_offset_ms: 800, bgm_volume: 25, max_minutes: 60 },
+  metadata = {}, initialLoad = true) {
   const nodes = new Map(), writes = [];
   const field = () => ({
     value: "", type: "number", dataset: {}, validity: { valid: true }, classList: { toggle() {} },
@@ -197,14 +198,86 @@ async function settingsPage(settings = { song_volume: 95, song_sync_offset_ms: 8
   });
   const source = await readFile(new URL("../web/settings.js", import.meta.url), "utf8");
   const api = vm.runInContext(source.replace(/^import .*;$/gm, "").replace(/^export /gm, "") +
-    "\n;({ pushLiveAudio, setupConfig, loadConfig, flush: liveAudio.flush, settings: () => configuration.settings })", ctx);
+    "\n;({ pushLiveAudio, setupConfig, loadConfig, readLiveControls, acceptDeskBoot, flush: liveAudio.flush, settings: () => configuration.settings })", ctx);
   const desk = await readFile(new URL("../web/studio-controls.js", import.meta.url), "utf8");
   const paint = vm.runInContext(desk.replace(/^import .*;$/gm, "").replace(/^export /gm, "") + "\nsetupDeskControls()", ctx);
   api.setupConfig(paint, paint);
-  await api.loadConfig();
+  if (initialLoad) await api.loadConfig();
   const save = () => node("save").click({ preventDefault() {}, currentTarget: node("save") });
   return { api, node, controls, network, save, writes };
 }
+
+test("before the first full read, each partial status versions only the fields it actually carries", async () => {
+  const boot = "first", revision = seq => ({ boot, seq });
+  const cfg = { auto_thank_gifts: true, auto_sing: false, max_minutes: 8, revision: revision(4) };
+  const { api, network } = await settingsPage(cfg, { boot_id: boot }, false);
+  const snapshot = network.get(), held = Promise.withResolvers();
+  network.get = () => held.promise;
+  const loading = api.loadConfig();
+  assert.ok(api.acceptDeskBoot(undefined, boot));
+  const poll = (seq, fields) => api.readLiveControls()({ live_controls: fields, settings_revision: revision(seq) });
+  poll(6, { auto_thank_gifts: false });
+  poll(7, { auto_welcome: true });
+  held.resolve(snapshot);
+  await loading;
+  const values = () => ["auto_thank_gifts", "auto_welcome", "auto_sing", "max_minutes"].map(key => api.settings()[key]);
+  assert.deepEqual(values(), [false, true, false, 8]);
+  poll(5, { auto_thank_gifts: true, auto_welcome: false, auto_sing: true });
+  assert.deepEqual(values(), [false, true, true, 8]);
+  poll(8, { auto_thank_gifts: true, auto_welcome: false });
+  assert.deepEqual(values(), [true, false, true, 8]);
+});
+
+test("a read started during a write uses the later saved rule in either response order", async () => {
+  const boot = "first", revision = seq => ({ boot, seq });
+  for (const freshConfig of [false, true]) {
+    const cfg = { auto_thank_gifts: false, revision: revision(1) };
+    const { api, network } = await settingsPage(cfg, { boot_id: boot });
+    api.pushLiveAudio({ auto_thank_gifts: true });
+    const held = Promise.withResolvers(), snapshot = network.get();
+    network.get = () => held.promise;
+    const loading = api.loadConfig();
+    await api.flush();
+    api.readLiveControls()({ live_controls: { auto_thank_gifts: freshConfig }, settings_revision: revision(freshConfig ? 2 : 3) });
+    if (freshConfig) snapshot.settings.revision = revision(3);
+    held.resolve(snapshot);
+    await loading;
+    assert.equal(api.settings().auto_thank_gifts, false, freshConfig ? "newer config" : "newer poll");
+  }
+});
+
+test("a restarted desk accepts lower revisions and still handles status without a revision", async () => {
+  const first = "previous", next = "restarted";
+  const cfg = { auto_thank_gifts: false, auto_sing: false, revision: { boot: first, seq: 40 } };
+  const metadata = { boot_id: first };
+  const { api, network } = await settingsPage(cfg, metadata);
+  api.pushLiveAudio({ auto_thank_gifts: true });
+  const get = network.get, prior = get(), held = Promise.withResolvers();
+  network.get = () => held.promise;
+  const loading = api.loadConfig();
+  const poll = api.readLiveControls();
+  await api.flush(); // This edit was acknowledged by the previous instance.
+  api.pushLiveAudio({ auto_sing: true }); // This edit is still pending.
+  assert.ok(api.acceptDeskBoot(first, next));
+  poll({ live_controls: { auto_thank_gifts: false, auto_sing: false }, settings_revision: { boot: next, seq: 1 } });
+  assert.equal(api.settings().auto_thank_gifts, false);
+  assert.equal(api.settings().auto_sing, true);
+  metadata.boot_id = next;
+  cfg.revision = { boot: next, seq: 0 };
+  network.get = get;
+  held.resolve(prior);
+  await loading;
+  assert.equal(api.settings().revision.boot, next);
+  assert.equal(api.settings().auto_thank_gifts, false);
+
+  const unversioned = api.readLiveControls();
+  cfg.revision = { boot: next, seq: 2 };
+  await api.loadConfig();
+  unversioned({ live_controls: { auto_thank_gifts: false } });
+  assert.equal(api.settings().auto_thank_gifts, true);
+  api.readLiveControls()({ live_controls: { auto_thank_gifts: false } });
+  assert.equal(api.settings().auto_thank_gifts, false);
+});
 
 test("real settings form merges three live controls when saving a different field before debounce", async () => {
   const { api, node, save, writes } = await settingsPage();

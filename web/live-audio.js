@@ -136,6 +136,7 @@ export function liveAudioSaver(options) {
   const captions = new CaptionPreference({ ...options, retryable, delay, unsaved: report("captions") });
   return {
     supports: key => key === "subtitles" || audio.supports(key),
+    isLiveControl: key => key === "subtitles" || routes.get(key) === "/api/live-controls",
     hasPending: () => !!captions.edit || audio.hasPending(),
     push({ subtitles, ...other }) {
       if (typeof subtitles === "boolean") captions.push(subtitles);

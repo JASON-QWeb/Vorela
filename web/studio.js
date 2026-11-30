@@ -251,8 +251,9 @@ async function tick(refresh = false) {
   try {
     const syncLive = readLiveControls();
     const v = await api("/api/status", undefined, "GET", poll.signal);
+    v.boot_id ??= v.settings_revision?.boot ?? v.subtitle_revision?.boot;
     if (poll.signal.aborted || !acceptDeskBoot(startedOn, v.boot_id)) return;
-    syncLive(v.live_controls, v.subtitle_revision);
+    syncLive(v);
     paint(v);
     timer++;
     if (document.hidden) monitor.cancel();

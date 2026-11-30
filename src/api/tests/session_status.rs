@@ -1,5 +1,52 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_and_form_reads_pair_each_rule_with_its_committed_settings_revision() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let writer = tokio::spawn({
+        let app = app.clone();
+        let barrier = barrier.clone();
+        async move {
+            for seq in 1..=32 {
+                let mut cfg = app.config();
+                cfg.auto_thank_gifts = seq % 2 == 0;
+                cfg.audience_mode = if cfg.auto_thank_gifts {
+                    "review"
+                } else {
+                    "reply"
+                }
+                .into();
+                barrier.wait().await;
+                app.set_config(cfg);
+                barrier.wait().await;
+            }
+        }
+    });
+    for _ in 1..=32 {
+        barrier.wait().await;
+        let poll = status(State(app.clone())).await;
+        let form = settings(State(app.clone())).await.unwrap();
+        barrier.wait().await;
+        for (fields, revision) in [
+            (&poll["live_controls"], &poll["settings_revision"]),
+            (&form["settings"], &form["settings"]["revision"]),
+        ] {
+            assert_eq!(revision["boot"], app.boot_id);
+            let enabled = revision["seq"].as_u64().unwrap() % 2 == 0;
+            assert_eq!(fields["auto_thank_gifts"], enabled);
+            assert_eq!(
+                fields["audience_mode"],
+                if enabled { "review" } else { "reply" }
+            );
+        }
+    }
+    writer.await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn start_checks_the_displayed_terms_inside_the_settings_gate() -> Result<()> {
     let dir = tempfile::tempdir()?;

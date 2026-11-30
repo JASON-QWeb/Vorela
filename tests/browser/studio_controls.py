@@ -83,6 +83,105 @@ class StudioControls(unittest.TestCase):
         self.addCleanup(self.local_api, "config", "PATCH", {k: original[k] for k in changes})
         self.local_api("config", "PATCH", changes)
 
+    def hold_reads(self, page, path):
+        routes = []
+
+        def hold(route):
+            if route.request.method != "GET":
+                route.continue_()
+                return
+            routes.append(route)
+            page.evaluate("([p,n]) => { (window.heldReads ??= {})[p] = n }", [path, len(routes)])
+
+        page.route("**/api/" + path, hold)
+
+        def request(number):
+            page.wait_for_function("([p,n]) => window.heldReads?.[p] >= n", arg=[path, number])
+            return routes[number - 1]
+
+        return request
+
+    def replay_policy_reads(self, stale_status):
+        switches = ("auto_thank_gifts", "auto_sing", "song_requests", "auto_welcome", "welcome_joins", "subtitles")
+        self.configure(live_platform="other", max_minutes=7, song_volume=37, recording=False,
+                       audience_mode="reply", **dict.fromkeys(switches, True))
+        page, other = self.page, self.other_desk()
+        page.reload()
+        page.get_by_role("button", name="设置", exact=True).click()
+        minutes, volume = page.locator("[name=max_minutes]"), page.locator("[name=song_volume]")
+        expect(minutes).to_have_value("7")
+        self.local_api("config", "PATCH", {"recording": True})
+
+        def change_rules(mode):
+            for key in switches:
+                with other.expect_response("**/api/live-controls") as write:
+                    other.locator(f"[data-live-control={key}]").click()
+                self.assertTrue(write.value.ok)
+            with other.expect_response("**/api/live-controls") as write:
+                other.locator("#liveAudienceMode").select_option(mode)
+            self.assertTrue(write.value.ok)
+
+        def check_rules(value, mode):
+            for key in switches:
+                expected = str(value).lower()
+                self.assertEqual(page.locator(f"[data-live-control={key}]").get_attribute("aria-pressed"), expected, key)
+                self.assertEqual(page.locator(f"[name={key}]").is_checked(), value, key)
+            self.assertEqual(page.locator("#liveAudienceMode").input_value(), mode)
+            self.assertEqual(page.locator("[name=audience_mode]").input_value(), mode)
+
+        polls = self.hold_reads(page, "status")
+        poll = polls(1)
+        if stale_status:
+            status = poll.fetch()
+            change_rules("review")
+        reads = self.hold_reads(page, "config")
+        minutes.fill("8")
+        page.locator("#save").click()
+        read = reads(1)
+        config = read.fetch()
+        volume.fill("047")
+        if not stale_status:
+            change_rules("review")
+            status = poll.fetch()
+        self.assertEqual(status.json()["live_controls"]["auto_thank_gifts"], stale_status)
+        self.assertEqual(config.json()["settings"]["auto_thank_gifts"], not stale_status)
+
+        def deliver_config():
+            read.fulfill(response=config)
+            expect(page.locator("#save")).not_to_have_attribute("aria-busy", "true")
+
+        def deliver_poll():
+            # The next poll starts only after the previous one has painted. Hold it too.
+            poll.fulfill(response=status)
+            polls(2)
+
+        first, last = (deliver_config, deliver_poll) if stale_status else (deliver_poll, deliver_config)
+        first()
+        check_rules(False, "review")
+        last()
+        check_rules(False, "review")
+        expect(page.locator("[name=recording]")).to_be_checked()
+        expect(volume).to_be_focused()
+        expect(volume).to_have_value("047")
+        self.assertEqual(self.local_api("config")["settings"]["song_volume"], 37)
+
+        change_rules("read")
+        polls(2).continue_()
+        next_poll = polls(3)
+        page.unroute("**/api/status")
+        next_poll.continue_()
+        check_rules(True, "read")
+        with page.expect_response("**/api/audio-live") as committed:
+            volume.press("Tab")
+        self.assertTrue(committed.value.ok)
+        self.assertEqual(self.local_api("config")["settings"]["song_volume"], 47)
+
+    def test_old_status_cannot_undo_a_newer_form_refresh(self):
+        self.replay_policy_reads(stale_status=True)
+
+    def test_old_form_refresh_keeps_newer_polled_rules_and_fills_other_fields(self):
+        self.replay_policy_reads(stale_status=False)
+
     def test_youtube_source_and_keys_reach_another_desk_through_polling(self):
         self.configure(live_platform="other", youtube_video="")
         self.local_api("key/youtube", "PUT", {"value": ""})

@@ -153,6 +153,7 @@ async fn status(State(app): S) -> Json<Value> {
             "song_requests": cfg.song_requests,
             "subtitles": cfg.subtitles,
         });
+        v["settings_revision"] = app.settings_revision();
         v["subtitle_revision"] = app.subtitle_revision();
         v["choreo_available"] = (!cfg.actions.is_empty()).into();
     }
