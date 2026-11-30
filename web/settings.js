@@ -175,6 +175,8 @@ function syncKeys(keys) {
 async function refreshKeys() {
   const d = await api("/api/config");
   configuration.keys = d.keys;
+  configuration.boot_id = d.boot_id;
+  configuration.douyin_generation = d.douyin_generation;
   syncKeys(d.keys);
   onUpdate();
 }

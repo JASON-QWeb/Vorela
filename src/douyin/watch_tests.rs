@@ -2,6 +2,55 @@ use super::*;
 use crate::state::Inner;
 use tokio::time::timeout;
 
+#[test]
+fn saved_source_invalidates_old_watcher_writes_even_if_the_room_is_reselected() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let mut cfg = app.config();
+    cfg.live_platform = "douyin".into();
+    cfg.douyin_room = "123".into();
+    cfg.douyin_port = 9009;
+    app.set_config(cfg.clone());
+    let first = Target::of(&app).unwrap();
+    let ready = "直播间正在直播，弹幕已接入";
+    first.status(&app, ready);
+    cfg.bgm_volume = 72;
+    app.set_config(cfg.clone());
+    assert_eq!(app.snapshot().douyin, ready);
+
+    for (room, program, port, platform) in [
+        ("456", "", 9010, "douyin"),
+        ("456", "douyinLive", 9010, "douyin"),
+        ("456", "douyinLive", 9011, "douyin"),
+        ("456", "douyinLive", 9011, "other"),
+        ("123", "", 9009, "douyin"),
+        ("", "", 9009, "douyin"),
+    ] {
+        let previous = Target::of(&app);
+        cfg.douyin_room = room.into();
+        cfg.douyin_program = program.into();
+        cfg.douyin_port = port;
+        cfg.live_platform = platform.into();
+        app.set_config(cfg.clone());
+        if let Some(stale) = previous {
+            stale.status(&app, ready);
+        }
+        first.status(&app, ready);
+        let view = app.snapshot();
+        assert!(view.douyin.is_empty());
+        assert_eq!(view.collector_platform, platform);
+        assert_eq!(
+            view.collector_room_configured,
+            platform == "douyin" && !room.is_empty()
+        );
+        if let Some(current) = Target::of(&app) {
+            current.status(&app, ready);
+            assert_eq!(app.snapshot().douyin, ready);
+        }
+    }
+    Ok(())
+}
+
 async fn stalled_close(app: &App, target: &Target) -> Outcome {
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
     // A close frame cannot fit into the transport while the peer is not reading.

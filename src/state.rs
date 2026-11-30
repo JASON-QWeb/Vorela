@@ -2,7 +2,7 @@ use crate::{
     config::{self, Settings, Tokens, now},
     file_cache::Catalog,
     prompt_store,
-    session::Run,
+    session::{Run, SessionClock},
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,10 @@ pub struct View {
     pub live_id: String,
     pub started: u64,
     pub limit_at: u64,
+    #[serde(skip)]
+    pub session_clock: Option<SessionClock>,
+    pub elapsed_ms: Option<u64>,
+    pub remaining_ms: Option<u64>,
     pub estimate_cny_per_minute: Option<f64>,
     pub ended: u64,
     pub subtitle: String,
@@ -69,6 +73,9 @@ pub struct View {
     pub input: String,
     /// Douyin comment collector state; empty when no room is set.
     pub douyin: String,
+    pub douyin_generation: u64,
+    pub collector_platform: String,
+    pub collector_room_configured: bool,
     pub pending: u32,
     pub voice_busy: bool,
     pub singing: bool,
@@ -79,6 +86,21 @@ pub struct View {
     pub choreo: bool,
 }
 impl View {
+    pub fn finish_timing(&mut self, ended: u64) {
+        if let Some(clock) = self.session_clock.take() {
+            clock.sample(self);
+        }
+        self.remaining_ms = None;
+        self.limit_at = 0;
+        self.estimate_cny_per_minute = None;
+        self.ended = ended;
+    }
+
+    fn invalidate_douyin(&mut self) {
+        self.douyin_generation += 1;
+        self.douyin.clear();
+    }
+
     pub fn clear_events(&mut self) {
         self.events.clear();
         self.events_seq += 1;
@@ -313,12 +335,29 @@ impl Inner {
     pub fn config(&self) -> Settings {
         lock(&self.conf).clone()
     }
+    pub fn config_with_douyin_generation(&self) -> (Settings, u64) {
+        let cfg = lock(&self.conf);
+        (cfg.clone(), lock(&self.view).douyin_generation)
+    }
     pub fn set_config(&self, settings: Settings) {
-        *lock(&self.conf) = settings;
+        {
+            let mut cfg = lock(&self.conf);
+            if cfg.live_platform != settings.live_platform
+                || cfg.douyin_room != settings.douyin_room
+                || cfg.douyin_port != settings.douyin_port
+                || cfg.douyin_program != settings.douyin_program
+            {
+                lock(&self.view).invalidate_douyin();
+            }
+            *cfg = settings;
+        }
         self.config_changed.send_modify(|v| *v += 1);
     }
     pub fn store_key(&self, name: &str, value: &str) -> Result<()> {
         config::store_key(name, value)?;
+        if name == "douyin" {
+            lock(&self.view).invalidate_douyin();
+        }
         self.config_changed.send_modify(|v| *v += 1);
         Ok(())
     }
@@ -346,7 +385,20 @@ impl Inner {
             .ok_or_else(|| anyhow::anyhow!("会话未就绪"))
     }
     pub fn snapshot(&self) -> View {
-        let mut v = lock(&self.view).clone();
+        let mut v = {
+            let cfg = lock(&self.conf);
+            let mut v = lock(&self.view).clone();
+            v.collector_platform.clone_from(&cfg.live_platform);
+            v.collector_room_configured = match cfg.live_platform.as_str() {
+                "douyin" => !cfg.douyin_room.trim().is_empty(),
+                "youtube" => !cfg.youtube_video.trim().is_empty(),
+                _ => false,
+            };
+            v
+        };
+        if let Some(clock) = v.session_clock {
+            clock.sample(&mut v);
+        }
         if lock(&self.screen)
             .seen
             .is_none_or(|seen| seen.elapsed() > std::time::Duration::from_secs(12))

@@ -1,4 +1,5 @@
 mod bgm_control;
+mod start;
 use crate::{
     audience, audio,
     config::{self, Settings},
@@ -109,7 +110,7 @@ pub fn routes() -> Router<App> {
         )
         .route("/api/key/{name}", put(secret))
         .route("/api/avatar", get(avatar).put(upload).delete(remove))
-        .route("/api/start", post(start))
+        .route("/api/start", post(start::handle))
         .route("/api/stop", post(stop))
         .route("/api/recover", post(recover))
         .route("/api/command", post(command))
@@ -134,6 +135,9 @@ pub fn routes() -> Router<App> {
 async fn status(State(app): S) -> Json<Value> {
     let view = app.snapshot();
     let mut v = json!(&view);
+    if let Some(seconds) = view.metrics.billed_seconds.filter(|s| *s > (1 << 53) - 1) {
+        v["metrics"]["billed_seconds_exact"] = json!(seconds.to_string());
+    }
     let s = lock(&app.screen);
     let (source, frame) = s.monitor(&view.live_id);
     v["boot_id"] = json!(app.boot_id);
@@ -154,9 +158,9 @@ async fn settings(State(app): S) -> Api<Json<Value>> {
     for n in config::KEY_NAMES {
         keys.insert(n.into(), json!(secrets.get(n)?.is_some()));
     }
-    let cfg = app.config();
+    let (cfg, douyin_generation) = app.config_with_douyin_generation();
     Ok(Json(
-        json!({"settings":cfg,"keys":keys,"avatar":app.dir.join("avatar.image").is_file(),
+        json!({"settings":cfg,"boot_id":app.boot_id,"douyin_generation":douyin_generation,"keys":keys,"avatar":app.dir.join("avatar.image").is_file(),
         "ffmpeg":audio::ffmpeg().is_some(),"unconfirmed":app.dir.join("open-session.json").is_file(),"data_dir":app.dir}),
     ))
 }
@@ -253,16 +257,6 @@ async fn avatar(State(app): S) -> Api<Response> {
         Err(e) => return Err(anyhow::Error::new(e).context("无法读取角色图").into()),
     };
     Ok(asset(config::image_type(&b)?, b))
-}
-#[derive(Deserialize, Default)]
-struct StartReq {
-    #[serde(default)]
-    keep_events: bool,
-}
-async fn start(State(app): S, q: Option<Json<StartReq>>) -> Api<Json<Value>> {
-    let keep_events = q.map(|Json(v)| v.keep_events).unwrap_or(false);
-    session::start(&app, keep_events).await?;
-    Ok(ok())
 }
 async fn events_clear(State(app): S) -> Api<Json<Value>> {
     lock(&app.view).clear_events();

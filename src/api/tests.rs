@@ -3,6 +3,85 @@ use crate::state::{Inner, StageSong};
 use std::time::Duration;
 
 #[tokio::test]
+async fn start_checks_the_displayed_terms_inside_the_settings_gate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let mut cfg = app.config();
+    cfg.estimate_cny_per_minute = 51.248178375505404;
+    app.set_config(cfg.clone());
+    let confirmed = Bytes::from(serde_json::to_vec(
+        &json!({"keep_events":true, "confirmed_terms":{
+            "max_minutes":cfg.max_minutes, "estimate_cny_per_minute":cfg.estimate_cny_per_minute
+        }}),
+    )?);
+    for change_rate in [true, false] {
+        let gate = app.gate.lock().await;
+        let request = session::start(&app, serde_json::from_slice(&confirmed)?);
+        tokio::pin!(request);
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let mut edited = cfg.clone();
+        if change_rate {
+            edited.estimate_cny_per_minute = cfg.estimate_cny_per_minute.next_up();
+        } else {
+            edited.max_minutes += 1;
+        }
+        app.set_config(edited);
+        drop(gate);
+        let error = request.await.unwrap_err().to_string();
+        assert!(error.contains("连线时限或估算单价已更改"));
+        assert!(lock(&app.run).is_none());
+        assert!(!dir.path().join("open-session.json").exists());
+        app.set_config(cfg.clone());
+    }
+    // Exercise the public route without an avatar, so accepted requests stop at local prerequisites.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = format!("http://{}/api/start", listener.local_addr()?);
+    let service =
+        tokio::spawn(axum::serve(listener, routes().with_state(app.clone())).into_future());
+    let post = || app.http.post(&url);
+    for request in [
+        post()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(confirmed.clone()),
+        post().json(&json!({"keep_events":true})),
+        post().json(&json!({})),
+        post(),
+    ] {
+        let response = request.send().await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = response.json::<Value>().await?;
+        assert!(matches!(
+            error["error"].as_str(),
+            Some("请先在设置中保存 Vidu 密钥" | "请上传自己的角色图或填写 avatar_id")
+        ));
+    }
+    for terms in [
+        Value::Null,
+        json!({"max_minutes":5}),
+        json!({"estimate_cny_per_minute":0}),
+    ] {
+        let res = post()
+            .json(&json!({"confirmed_terms":terms}))
+            .send()
+            .await?;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    for request in [
+        post().body(confirmed.clone()),
+        post()
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(confirmed),
+    ] {
+        assert_eq!(
+            request.send().await?.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+    }
+    service.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn avatar_io_preserves_image_bytes_and_respects_directory_handoff() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = Inner::new(dir.path().into())?;
@@ -53,6 +132,20 @@ async fn status_tracks_events_including_repeated_clears() -> Result<()> {
         assert_eq!(v["events_seq"], seq);
         assert_eq!(v["events"], json!([]));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_preserves_large_settled_seconds_for_the_desk() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    lock(&app.view).metrics.billed_seconds = Some(u64::MAX);
+    let snapshot = status(State(app)).await;
+    assert_eq!(snapshot["metrics"]["billed_seconds"], u64::MAX);
+    assert_eq!(
+        snapshot["metrics"]["billed_seconds_exact"],
+        u64::MAX.to_string()
+    );
     Ok(())
 }
 

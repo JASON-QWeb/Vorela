@@ -77,6 +77,7 @@ fn ms_token_uses_the_original_charset() {
 #[test]
 fn decodes_gzip_frames_acks_and_live_end() {
     let target = Target {
+        generation: 0,
         room: "1".into(),
         port: 0,
         program: String::new(),
@@ -153,6 +154,7 @@ fn gift_frames_fall_back_to_the_envelope_id_and_deduplicate_replays() -> anyhow:
     use crate::douyin::{handle, proto};
 
     let target = Target {
+        generation: 0,
         room: "1".into(),
         port: 0,
         program: String::new(),
@@ -210,6 +212,7 @@ fn gift_frames_fall_back_to_the_envelope_id_and_deduplicate_replays() -> anyhow:
 #[test]
 fn websocket_url_parses_as_a_request() {
     let target = Target {
+        generation: 0,
         room: "1".into(),
         port: 0,
         program: String::new(),

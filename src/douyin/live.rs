@@ -17,7 +17,7 @@ use super::{
     params::{self, Screen},
     proto::{self, ChatMessage, ControlMessage, GiftMessage, MemberMessage, PushFrame, Response},
     sign::{WebsocketSigner, a_bogus_at},
-    status, wait_with_combos,
+    wait_with_combos,
 };
 use crate::state::App;
 use futures_util::{SinkExt, StreamExt};
@@ -625,7 +625,7 @@ pub(super) async fn listen(app: &App, target: &Target, combos: &mut super::Combo
         Ok(s) => s,
         Err(e) => return Outcome::Failed(e),
     };
-    status(app, format!("正在连接抖音直播间 {}", target.room));
+    target.status(app, format!("正在连接抖音直播间 {}", target.room));
     let setup = async {
         session.identify().await?;
         session.fetch_im().await;
@@ -689,7 +689,7 @@ pub(super) async fn listen(app: &App, target: &Target, combos: &mut super::Combo
         session.heartbeat = Duration::from_secs(ping as u64);
     }
     let name = session.info.live_name.trim().to_owned();
-    status(
+    target.status(
         app,
         if name.is_empty() {
             "直播间正在直播，弹幕已接入".to_owned()
