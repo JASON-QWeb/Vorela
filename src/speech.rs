@@ -606,9 +606,8 @@ pub async fn worker(app: App, run: Arc<Run>) {
         {
             let mut g = lock(&run.song_gifts);
             run.singing.store(false, Ordering::SeqCst);
-            if interrupted || stopped {
-                g.clear();
-            }
+            // A failed song can exit before its gifts were settled.
+            g.clear();
         }
         {
             let mut media = Media::lock(&app);

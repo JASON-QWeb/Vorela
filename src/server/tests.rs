@@ -4,6 +4,7 @@ use anyhow::Result;
 
 const EMBEDDED: &[&str] = &[
     "/studio.js",
+    "/studio-controls.js",
     "/settings.js",
     "/i18n.js",
     "/i18n-en.json",

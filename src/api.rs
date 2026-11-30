@@ -1,4 +1,5 @@
 mod bgm_control;
+mod live_controls;
 use crate::{
     audience, audio,
     config::{self, Settings},
@@ -90,7 +91,6 @@ pub fn routes() -> Router<App> {
         .route("/api/bgm/online/import", post(crate::bgm::import))
         .route("/api/bgm/online/request", post(crate::bgm::request))
         .route("/api/bgm/control", post(bgm_control))
-        .route("/api/audio-live", post(audio_live))
         .route("/api/stage/events", get(stage_events))
         .route("/api/stage/track/{id}", get(track_audio))
         .route("/api/stage/track/{id}/wav", get(track_wav))
@@ -102,7 +102,6 @@ pub fn routes() -> Router<App> {
         .route("/api/test-audio/{id}", get(test_audio))
         .route("/api/test-audio/{id}/{client}", post(test_receipt))
         .route("/api/balance", get(balance))
-        .route("/api/config", get(settings).put(update))
         .route(
             "/api/prompts/{id}/{language}",
             get(prompt_document).put(save_prompt),
@@ -126,6 +125,7 @@ pub fn routes() -> Router<App> {
         .route("/api/recording", post(recording))
         .route("/api/quit", post(quit))
         .route("/sdk/trtc.js", get(sdk))
+        .merge(live_controls::routes())
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .merge(audience_inputs)
         .merge(audio_uploads)
@@ -162,19 +162,23 @@ async fn settings(State(app): S) -> Api<Json<Value>> {
 }
 async fn update(State(app): S, Json(c): Json<Settings>) -> Api<Json<Value>> {
     let _g = app.gate.lock().await;
-    busy(&app)?;
+    save_settings(&app, &app.config(), c).await
+}
+
+// Both the replacement and the field patch hold app.gate through this commit.
+async fn save_settings(app: &App, previous: &Settings, c: Settings) -> Api<Json<Value>> {
+    busy(app)?;
     c.validate()?;
-    let previous = app.config();
     let lang_changed = previous.live_language != c.live_language;
     if previous.prompt_profile != c.prompt_profile {
         app.prompts.prepare(&c.prompt_profile, None)?;
     }
     if lang_changed {
-        services::ModelService::Voice.stop(&app).await?;
+        services::ModelService::Voice.stop(app).await?;
     }
     config::write_json(&app.dir.join("settings.json"), &c)?;
     {
-        let mut media = crate::media::Media::lock(&app);
+        let mut media = crate::media::Media::lock(app);
         app.set_config(c);
         media.changed(&[crate::media::Part::Bgm]);
     }
@@ -688,50 +692,6 @@ async fn bgm_audio(State(app): S, Path(id): Path<uuid::Uuid>) -> Api<Response> {
 async fn bgm_wav(State(app): S, Path(id): Path<uuid::Uuid>) -> Api<Response> {
     let bytes = crate::library::bgm_wav(&app, id).await?;
     Ok(asset("audio/wav", bytes))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AudioLiveUpdate {
-    #[serde(default)]
-    song_audio_mode: Option<String>,
-    #[serde(default)]
-    song_sync_offset_ms: Option<u32>,
-    #[serde(default)]
-    song_volume: Option<u32>,
-    #[serde(default)]
-    bgm_volume: Option<u32>,
-    #[serde(default)]
-    bgm_duck_percent: Option<u32>,
-}
-async fn audio_live(State(app): S, Json(q): Json<AudioLiveUpdate>) -> Api<Json<Value>> {
-    let _g = app.gate.lock().await;
-    let mut cfg = app.config();
-    if let Some(m) = q.song_audio_mode {
-        cfg.song_audio_mode = m;
-    }
-    if let Some(ms) = q.song_sync_offset_ms {
-        cfg.song_sync_offset_ms = ms;
-    }
-    if let Some(v) = q.song_volume {
-        cfg.song_volume = v;
-    }
-    if let Some(v) = q.bgm_volume {
-        cfg.bgm_volume = v;
-    }
-    if let Some(v) = q.bgm_duck_percent {
-        cfg.bgm_duck_percent = v;
-    }
-    cfg.validate()?;
-    let song_vol = cfg.song_volume as f32 / 100.0;
-    config::write_json(&app.dir.join("settings.json"), &cfg)?;
-    let mut media = crate::media::Media::lock(&app);
-    app.set_config(cfg);
-    if let Some(s) = lock(&app.screen).song.as_mut() {
-        s.volume = song_vol;
-    }
-    media.changed(&[crate::media::Part::Song, crate::media::Part::Bgm]);
-    Ok(ok())
 }
 
 fn stage_subscription(

@@ -1,3 +1,4 @@
+import { setupDeskControls } from "./studio-controls.js";
 import { loadDances, paintDance } from "./studio-dance.js";
 import { monitorFrames } from "./studio-monitor.js";
 import { setupOnlineBgm, paintOnlineBgm, loadBgm as loadBgmList } from "./online-bgm.js";
@@ -12,7 +13,6 @@ import {
   notify,
   confirmAction,
   setupConfig,
-  pushLiveAudio,
   loadConfig,
   configuration,
   voiceStatus,
@@ -295,27 +295,12 @@ async function tick(refresh = false) {
   }
 }
 
-function syncLiveAudioControls() {
-  const s = configuration?.settings;
-  if (!s) return;
-  if (el("liveSongVol")) {
-    el("liveSongVol").value = s.song_volume ?? 95;
-    el("liveSongVolVal").textContent = (s.song_volume ?? 95) + "%";
-  }
-  if (el("liveSyncOffset")) {
-    el("liveSyncOffset").value = s.song_sync_offset_ms ?? 800;
-  }
-  if (el("liveBgmVol")) {
-    el("liveBgmVol").value = s.bgm_volume ?? 25;
-    el("liveBgmVolVal").textContent = (s.bgm_volume ?? 25) + "%";
-  }
-}
-
+const syncDeskControls = setupDeskControls();
 setupConfig(() => {
   refreshAvatar();
-  syncLiveAudioControls();
+  syncDeskControls();
   if (state) paint(state);
-});
+}, syncDeskControls);
 
 action("chooseRole", () => tab("config"));
 
@@ -690,22 +675,6 @@ el("bgmTracks").onchange = async () => {
       notify(e.message);
     }
   }
-};
-
-function bindVolume(id, field) {
-  el(id).oninput = (e) => {
-    const value = Number(e.target.value);
-    el(id + "Val").textContent = value + "%";
-    pushLiveAudio({ [field]: value });
-  };
-}
-bindVolume("liveSongVol", "song_volume");
-bindVolume("liveBgmVol", "bgm_volume");
-
-el("liveSyncOffset").onchange = (e) => {
-  const v = Math.max(0, Math.min(4000, Math.round(Number(e.target.value) || 0)));
-  e.target.value = v;
-  pushLiveAudio({ song_sync_offset_ms: v });
 };
 
 action("removeRef", () => api("/api/command", { kind: "remove_reference" }));

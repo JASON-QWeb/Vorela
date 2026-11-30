@@ -769,3 +769,13 @@ audio {
   cursor: pointer;
   padding-top: 2px;
 }
+
+.desk-chips, .mode-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.live-controls .cell-top { flex-wrap: wrap; }
+.mode-picker { color: var(--body); font-size: 12px; }
+.mode-picker select { width: auto; padding-block: 4px; }
+.live-controls .btn-chip[aria-pressed="true"] {
+  color: var(--live-ink);
+  background: var(--live-bg);
+  border-color: var(--live);
+}

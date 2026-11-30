@@ -126,6 +126,23 @@ fn format_spoken_gift_desc(gift_name: &str, count: u64, is_english: bool) -> Str
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GiftPolicy {
+    Thank,
+    Read,
+    Ignore,
+}
+
+pub fn gift_policy(cfg: &Settings) -> GiftPolicy {
+    if cfg.auto_thank_gifts {
+        GiftPolicy::Thank
+    } else if cfg.audience_mode == "read" {
+        GiftPolicy::Read
+    } else {
+        GiftPolicy::Ignore
+    }
+}
+
 pub fn read_gift(english: bool, viewer: Option<&str>, gift: &str, count: u64) -> String {
     let spoken_gift_desc = format_spoken_gift_desc(gift, count, english);
     match viewer {
@@ -184,6 +201,8 @@ pub fn receive(app: &App, input: Incoming, source: &str) -> Result<bool> {
         seen.push_back(id);
     }
 
+    // Live-control commits use the same admission lock as gifts, joins and the director.
+    let _admission = crate::media::Media::lock(app);
     let cfg = app.config();
     let live = {
         let mut v = lock(&app.view);
@@ -208,7 +227,6 @@ fn receive_join(app: &App, cfg: &Settings, plat: &str, author: &str, live: bool)
         return;
     }
     app.event(format!("{plat}·进房"), author.to_owned());
-    let _admission = crate::media::Media::lock(app);
     if live
         && !app.is_dancing()
         && cfg.welcome_joins
@@ -259,70 +277,64 @@ fn receive_gift(app: &App, cfg: &Settings, plat: &str, input: &Incoming) {
         format!("{author} · {gift_desc}")
     };
     app.event(format!("{plat}·礼物"), detail);
-    let _admission = crate::media::Media::lock(app);
     let phase = lock(&app.view).phase.clone();
-    if matches!(phase.as_str(), "live" | "reconnecting") || app.is_dancing() {
-        let safe_author = sanitize_author(author, cfg.is_english());
-        let active = lock(&app.run).clone();
-        if let Some(run) = active
-            && !run.stop.is_cancelled()
-        {
-            let gift = PendingGift {
-                author: safe_author.clone(),
-                gift_name: gname.to_owned(),
-                count: u64::from(gift_count),
-            };
-            if phase == "live" && director::try_buffer_song_gift(&run, &gift) {
-                app.event(
-                    "礼物暂存",
-                    format!("正在唱歌，{gift_desc} 已暂存至唱完后统一答谢"),
-                );
-                return;
-            }
-            if crate::dance::buffer_gift(app, &run, plat, input, gift) {
-                app.event(
-                    "礼物暂存",
-                    if app.is_dancing() {
-                        format!("正在播放舞蹈，{gift_desc} 已暂存至舞蹈结束后统一答谢")
-                    } else {
-                        format!("正在恢复连线，{gift_desc} 已暂存待谢")
-                    },
-                );
-                return;
-            }
-            let job = if cfg.auto_thank_gifts {
-                if cfg.tts_mode != "system" {
-                    Some(Job::AutoReply {
-                        event: Event::Gift {
-                            viewer: safe_author,
-                            name: gname.to_owned(),
-                            description: spoken_gift_desc,
-                            count: gift_count,
-                            comment: (!text.is_empty() && text != gname && text != gift_desc)
-                                .then(|| text.to_owned()),
-                        },
-                        label: format!("感谢礼物 · {gift_desc}"),
-                    })
-                } else {
-                    None
-                }
-            } else if cfg.audience_mode == "read" {
-                let line = read_gift(
-                    cfg.is_english(),
-                    safe_author.as_deref(),
-                    gname,
-                    u64::from(gift_count),
-                );
-                Some(Job::Speak(line))
+    if !matches!(phase.as_str(), "live" | "reconnecting") && !app.is_dancing() {
+        return;
+    }
+    let Some(run) = lock(&app.run).clone().filter(|r| !r.stop.is_cancelled()) else {
+        return;
+    };
+    let safe_author = sanitize_author(author, cfg.is_english());
+    let gift = PendingGift {
+        author: safe_author.clone(),
+        gift_name: gname.to_owned(),
+        count: u64::from(gift_count),
+    };
+    let policy = gift_policy(cfg);
+    if phase == "live"
+        && cfg.tts_mode != "system"
+        && policy != GiftPolicy::Ignore
+        && director::try_buffer_song_gift(&run, &gift)
+    {
+        app.event(
+            "礼物暂存",
+            format!("正在唱歌，{gift_desc} 已暂存至唱完后处理"),
+        );
+        return;
+    }
+    if crate::dance::buffer_gift(app, &run, plat, input, gift) {
+        app.event(
+            "礼物暂存",
+            if app.is_dancing() {
+                format!("正在播放舞蹈，{gift_desc} 已暂存至舞蹈结束后统一答谢")
             } else {
-                None
-            };
-            if let Some(j) = job
-                && let Err(e) = speech::enqueue_in(app, &run, j, true)
-            {
-                app.event("礼物", format!("未排入感谢：{e}"));
-            }
-        }
+                format!("正在恢复连线，{gift_desc} 已暂存待谢")
+            },
+        );
+        return;
+    }
+    let job = match policy {
+        GiftPolicy::Thank if cfg.tts_mode != "system" => Job::AutoReply {
+            event: Event::Gift {
+                viewer: safe_author,
+                name: gname.to_owned(),
+                description: spoken_gift_desc,
+                count: gift_count,
+                comment: (!text.is_empty() && text != gname && text != gift_desc)
+                    .then(|| text.to_owned()),
+            },
+            label: format!("感谢礼物 · {gift_desc}"),
+        },
+        GiftPolicy::Read => Job::Speak(read_gift(
+            cfg.is_english(),
+            safe_author.as_deref(),
+            gname,
+            u64::from(gift_count),
+        )),
+        _ => return,
+    };
+    if let Err(e) = speech::enqueue_in(app, &run, job, true) {
+        app.event("礼物", format!("未排入感谢：{e}"));
     }
 }
 
