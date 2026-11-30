@@ -328,6 +328,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_bundled_event_variant_keeps_its_required_placeholders() {
+        for english in [false, true] {
+            let profile = Profile::defaults(english);
+            for (scene, required) in [
+                (Scene::SongGifts, &["{gifts}"][..]),
+                (Scene::GiftNamed, &["{viewer}", "{gift}"]),
+                (Scene::GiftAnonymous, &["{gift}"]),
+                (Scene::Join, &["{viewer}"]),
+                (Scene::SongIntro, &["{song}"]),
+            ] {
+                let lines = &profile.events[&scene];
+                assert!(!lines.is_empty());
+                for line in lines {
+                    for key in required {
+                        assert!(line.contains(key), "{scene:?}: {line} is missing {key}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gift_rules_do_not_hijack_small_gift_combos_and_support_min_count() {
         let knowledge = "\
 Q：观众送了小心心、点赞、玫瑰、灯牌等小礼物怎么感谢？

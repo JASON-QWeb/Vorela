@@ -30,6 +30,7 @@ CONTENT = set(u"""
 同一数据目录已有 Vorela 在运行|无法打开默认浏览器|Vorela 正在 127.0.0.1:{port} 运行
 －小柔演唱|-小柔演唱|—小柔演唱|_小柔演唱|（小柔演唱）|(小柔演唱)|小柔演唱|97云烟成雨|101红豆|2002年的第一场雪
 自然投入地唱歌，神情柔和灵动，随旋律轻轻晃动|唱完歌微笑看向镜头，神态温柔放松
+唱完啦，谢谢大家|，也谢谢{gifts}
 小明|玫瑰|晚上好呀，唱首歌听听|中文
 """.replace("\n", "|").split("|")) - {""}
 # Shown only as parts of another message, which the check lists instead.
