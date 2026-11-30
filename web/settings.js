@@ -297,27 +297,46 @@ function showProgress(prefix, progress) {
   else meter.removeAttribute("aria-valuenow");
 }
 
-// True while a local service is starting, so the caller can poll faster.
-export let servicesStarting = false;
+// Keep checking a requested or starting service until it reports a terminal state.
+const pendingServices = new Set();
+export const servicesStarting = () => pendingServices.size > 0;
+let serviceCheck;
 
-export async function voiceStatus() {
+function usesLocalService(endpoint, port) {
   try {
-    const [v, m] = await Promise.all([api("/api/voice"), api("/api/model")]);
-    const vs = el("voiceState");
-    const ms = el("modelState");
-    vs.textContent = t("本机语音 · {0}", tr(v.message));
-    vs.classList.toggle("is-ready", /^已就绪/.test(v.message));
-    ms.textContent = t("本机对话 · {0}", tr(m.message));
-    ms.classList.toggle("is-ready", /^已就绪/.test(m.message));
-    showProgress("voice", v.progress);
-    showProgress("model", m.progress);
-    servicesStarting = v.message === "启动中" || m.message === "启动中";
-  } catch (e) {
-    const vs = el("voiceState");
-    vs.textContent = e.message;
-    vs.classList.remove("is-ready");
-    servicesStarting = false;
-  }
+    const url = new URL(endpoint);
+    return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && url.port === port;
+  } catch { return false; }
+}
+
+function showService(name, result) {
+  const voice = name === "voice", label = voice ? "本机语音 · {0}" : "本机对话 · {0}";
+  const s = result.value;
+  if (s?.starting) pendingServices.add(name);
+  else if (s) pendingServices.delete(name);
+  const message = tr(s?.message) || result.reason?.message || t("状态未知");
+  const banner = el(name + "State");
+  banner.textContent = t(label, message);
+  banner.classList.toggle("is-ready", !!s?.ready);
+  el(voice ? "stopVoice" : "stopModel").disabled = !s?.managed;
+  showProgress(name, s?.progress);
+  const cfg = configuration?.settings;
+  const chip = el(voice ? "deskVoiceState" : "deskModelState");
+  chip.hidden = !(voice ? cfg?.tts_mode === "mlx" && usesLocalService(cfg.tts_endpoint, "19849")
+    : usesLocalService(cfg?.llm_endpoint, "19847"));
+  chip.textContent = t(label, t(s?.ready ? "已就绪" : s?.starting ? "启动中" : s ? "未就绪" : "状态未知"));
+  chip.title = message;
+  chip.classList.toggle("is-live", !!s?.ready);
+}
+
+export async function voiceStatus({ polling = false } = {}) {
+  if (polling && serviceCheck) return;
+  const check = serviceCheck = Promise.allSettled([api("/api/voice"), api("/api/model")]);
+  const results = await check;
+  if (check !== serviceCheck) return;
+  serviceCheck = undefined;
+  showService("voice", results[0]);
+  showService("model", results[1]);
 }
 
 const savedPassHint = "已保存，留空沿用";
@@ -509,14 +528,18 @@ function bindAvatarControls() {
 }
 
 function bindServiceControls() {
-  action("startModel", async () => {
-    notify(tr((await api("/api/model", {})).message));
-    await voiceStatus();
-  });
-  action("startVoice", async () => {
-    notify(tr((await api("/api/voice", {})).message));
-    await voiceStatus();
-  });
+  for (const [id, path] of [["Model", "/api/model"], ["Voice", "/api/voice"]]) {
+    for (const [verb, method] of [["start", "POST"], ["stop", "DELETE"]]) {
+      action(verb + id, async () => {
+        try {
+          notify(tr((await api(path, undefined, method)).message));
+          pendingServices.add(id.toLowerCase());
+        } finally {
+          await voiceStatus();
+        }
+      });
+    }
+  }
   action("checkVidu", async () => {
     const b = await api("/api/balance");
     const labels = { test: "测试", metered: "计量", concurrent: "并发" };

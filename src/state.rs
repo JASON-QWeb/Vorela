@@ -2,6 +2,7 @@ use crate::{
     config::{self, Settings, Tokens, now},
     file_cache::Catalog,
     prompt_store,
+    services::{LocalModel, ModelService},
     session::Run,
 };
 use anyhow::Result;
@@ -232,8 +233,8 @@ pub struct Inner {
     pub journal_writable: Mutex<bool>,
     pub http: reqwest::Client,
     pub quit: CancellationToken,
-    pub voice_process: tokio::sync::Mutex<Option<crate::process_group::ProcessGroup>>,
-    pub chat_process: tokio::sync::Mutex<Option<crate::process_group::ProcessGroup>>,
+    pub voice_service: LocalModel,
+    pub chat_service: LocalModel,
     pub obs_gate: tokio::sync::Mutex<()>,
     pub music_lookups: Arc<tokio::sync::Semaphore>,
     pub library_gate: tokio::sync::Mutex<()>,
@@ -275,6 +276,8 @@ impl Inner {
             tracks: Catalog::new(dir.join("tracks.json")),
             bgm: Catalog::new(dir.join("bgm.json")),
             dances: Catalog::new(dir.join("dances.json")),
+            voice_service: ModelService::Voice.local(&dir),
+            chat_service: ModelService::Chat.local(&dir),
             dir,
             view: Mutex::new(view),
             screen: Mutex::new(Screen::default()),
@@ -287,8 +290,6 @@ impl Inner {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             quit: CancellationToken::new(),
-            voice_process: tokio::sync::Mutex::new(None),
-            chat_process: tokio::sync::Mutex::new(None),
             obs_gate: tokio::sync::Mutex::new(()),
             music_lookups: Arc::new(tokio::sync::Semaphore::new(4)),
             library_gate: tokio::sync::Mutex::new(()),

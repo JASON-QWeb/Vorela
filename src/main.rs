@@ -416,7 +416,10 @@ mod tests {
             cfg.douyin_port = helper_port;
         }
         let mut pids = vec![];
-        for (name, process) in [("chat", &app.chat_process), ("voice", &app.voice_process)] {
+        for (name, process) in [
+            ("chat", &app.chat_service.process),
+            ("voice", &app.voice_service.process),
+        ] {
             let mut cmd = Command::new("/bin/sh");
             cmd.current_dir(dir.path()).args(["-c",
                 r#"/bin/sh -c 'trap "" TERM; exec /bin/sleep 60' & echo $! > "$1.child"; echo $$ > "$1.pid"; wait"#,
@@ -461,7 +464,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            app.chat_process.lock().await.is_none() && app.voice_process.lock().await.is_none()
+            app.chat_service.process.lock().await.is_none()
+                && app.voice_service.process.lock().await.is_none()
         );
         for pid in pids {
             let process = Command::new("ps")

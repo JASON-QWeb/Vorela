@@ -245,7 +245,10 @@
               <div class="cell-top"><h2 id="h-local">本机服务</h2></div>
               <div class="service-launchers">
                 <div>
-                  <button type="button" id="startModel" class="btn-chip">启动本机对话</button>
+                  <div class="service-buttons">
+                    <button type="button" id="startModel" class="btn-chip">启动本机对话</button>
+                    <button type="button" id="stopModel" class="btn-chip" disabled>停止本机对话</button>
+                  </div>
                   <div class="service-banner" id="modelState"></div>
                   <div class="service-progress" id="modelProgress" hidden>
                     <div class="service-progress-row">
@@ -256,7 +259,10 @@
                   </div>
                 </div>
                 <div>
-                  <button type="button" id="startVoice" class="btn-chip">启动本机 MLX</button>
+                  <div class="service-buttons">
+                    <button type="button" id="startVoice" class="btn-chip">启动本机 MLX</button>
+                    <button type="button" id="stopVoice" class="btn-chip" disabled>停止本机 MLX</button>
+                  </div>
                   <div class="service-banner" id="voiceState"></div>
                   <div class="service-progress" id="voiceProgress" hidden>
                     <div class="service-progress-row">

@@ -1,6 +1,7 @@
 use crate::{
     audio::{checked, limited},
     config,
+    process_group::ProcessGroup,
     state::App,
 };
 use anyhow::{Context, Result, ensure};
@@ -11,11 +12,14 @@ use sha2::{Digest, Sha384};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind},
+    net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
+    sync::Arc,
     time::Duration,
 };
+use tokio::{net::TcpStream, sync::Mutex, time::timeout};
 
 pub const SDK_HASH: &str = "ly1Gkjo/1LyiaAdx8mfZ4N/BpBIgFNVQK4FvKp25yli3N1IZPzfrEXSU/7ijlVfr";
 const SDK_URL: &str = "https://cdn.jsdelivr.net/npm/trtc-sdk-v5@5.21.0/trtc.js";
@@ -70,6 +74,13 @@ pub enum ModelService {
     Voice,
     Chat,
 }
+
+pub struct LocalModel {
+    pub port: u16,
+    pub dir: PathBuf,
+    pub process: Arc<Mutex<Option<ProcessGroup>>>,
+}
+
 impl ModelService {
     fn name(self) -> &'static str {
         match self {
@@ -77,30 +88,45 @@ impl ModelService {
             Self::Chat => "chat",
         }
     }
-    fn process(self, app: &App) -> &tokio::sync::Mutex<Option<crate::process_group::ProcessGroup>> {
-        match self {
-            Self::Voice => &app.voice_process,
-            Self::Chat => &app.chat_process,
+    pub fn local(self, data_dir: &Path) -> LocalModel {
+        let dir = std::env::var_os(format!("VORELA_{}_DIR", self.name().to_uppercase()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join(self.name()));
+        LocalModel {
+            port: match self {
+                Self::Voice => 19849,
+                Self::Chat => 19847,
+            },
+            dir,
+            process: Default::default(),
         }
     }
-    fn dir(self, app: &App) -> PathBuf {
-        std::env::var_os(format!("VORELA_{}_DIR", self.name().to_uppercase()))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| app.dir.join(self.name()))
+    fn instance(self, app: &App) -> &LocalModel {
+        match self {
+            Self::Voice => &app.voice_service,
+            Self::Chat => &app.chat_service,
+        }
     }
     fn log(self, app: &App) -> PathBuf {
         app.dir.join(format!("{}.log", self.name()))
     }
-    async fn voice_loaded_language(app: &App) -> Option<String> {
+    async fn probe(self, app: &App, path: &str) -> Option<Value> {
+        let port = self.instance(app).port;
         let r = app
             .http
-            .get("http://127.0.0.1:19849/v1/models")
+            .get(format!("http://127.0.0.1:{port}{path}"))
             .timeout(Duration::from_secs(2))
             .send()
             .await
             .ok()?;
+        if !r.status().is_success() {
+            return None;
+        }
         let b = limited(r, 2_000_000).await.ok()?;
-        let v = serde_json::from_slice::<serde_json::Value>(&b).ok()?;
+        serde_json::from_slice(&b).ok()
+    }
+    async fn voice_loaded_language(app: &App) -> Option<String> {
+        let v = Self::Voice.probe(app, "/v1/models").await?;
         if let Some(lang) = v["language"].as_str() {
             return Some(lang.to_owned());
         }
@@ -118,23 +144,11 @@ impl ModelService {
         Some("both".into())
     }
     async fn ready(self, app: &App) -> bool {
-        let addr = match self {
-            Self::Voice => "http://127.0.0.1:19849/openapi.json",
-            Self::Chat => "http://127.0.0.1:19847/v1/models",
+        let path = match self {
+            Self::Voice => "/openapi.json",
+            Self::Chat => "/v1/models",
         };
-        let Ok(r) = app
-            .http
-            .get(addr)
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await
-        else {
-            return false;
-        };
-        let Ok(b) = limited(r, 2_000_000).await else {
-            return false;
-        };
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) else {
+        let Some(v) = self.probe(app, path).await else {
             return false;
         };
         match self {
@@ -144,7 +158,7 @@ impl ModelService {
             Self::Chat => v["data"].is_array(),
         }
     }
-    async fn stop_process(slot: &mut Option<crate::process_group::ProcessGroup>) -> Result<()> {
+    async fn stop_process(slot: &mut Option<ProcessGroup>) -> Result<()> {
         if let Some(group) = slot.as_mut() {
             group
                 .stop()
@@ -156,44 +170,78 @@ impl ModelService {
     }
 
     pub async fn stop(self, app: &App) -> Result<()> {
-        let mut slot = self.process(app).lock().await;
+        let mut slot = self.instance(app).process.lock().await;
         Self::stop_process(&mut slot).await
     }
-    pub async fn launch(self, app: &App) -> Result<&'static str> {
-        let mut process = self.process(app).lock().await;
-        let desired_lang = app.config().live_language;
-        let ready = tokio::select! {
+    fn clear_progress(dir: &Path) -> Result<()> {
+        match fs::remove_file(dir.join("progress.json")) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+    pub async fn stop_user(self, app: &App) -> Result<&'static str> {
+        let local = self.instance(app);
+        let mut slot = local.process.clone().lock_owned().await;
+        let message = if slot.is_some() {
+            // Once admitted, finish reaping and deleting this generation's progress even
+            // if the HTTP request disappears. Start cannot replace it during cleanup.
+            let dir = local.dir.clone();
+            slot = tokio::spawn(async move {
+                Self::stop_process(&mut slot).await?;
+                Self::clear_progress(&dir)?;
+                anyhow::Ok(slot)
+            })
+            .await??;
+            "已停止本机服务"
+        } else {
+            "本机服务未运行"
+        };
+        let checked = self.ensure_port_free(app).await;
+        drop(slot);
+        checked?;
+        Ok(message)
+    }
+    async fn ensure_port_free(self, app: &App) -> Result<()> {
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.instance(app).port);
+        let connection = tokio::select! {
             biased;
             _ = app.quit.cancelled() => anyhow::bail!("Vorela 正在退出"),
-            ready = self.ready(app) => ready,
+            result = timeout(Duration::from_secs(2), TcpStream::connect(addr)) => result?,
         };
+        match connection {
+            Ok(_) => anyhow::bail!("该服务不是由当前 Vorela 启动，请手动关闭对应进程"),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub async fn launch(self, app: &App) -> Result<&'static str> {
+        let local = self.instance(app);
+        let mut process = local.process.lock().await;
+        let (ready, loaded, exited) = tokio::select! {
+            biased;
+            _ = app.quit.cancelled() => anyhow::bail!("Vorela 正在退出"),
+            result = self.observe(app, process.as_ref()) => result?,
+        };
+        if exited.is_some() {
+            Self::stop_process(&mut process).await?;
+            Self::clear_progress(&local.dir)?;
+        }
+        let desired_lang = app.config().live_language;
         if ready {
-            if matches!(self, Self::Voice) {
-                let loaded = tokio::select! {
-                    biased;
-                    _ = app.quit.cancelled() => anyhow::bail!("Vorela 正在退出"),
-                    lang = Self::voice_loaded_language(app) => lang,
-                };
-                if loaded.as_deref() == Some(desired_lang.as_str()) {
-                    return Ok("本机服务已就绪");
-                }
-                ensure!(
-                    process.is_some(),
-                    "本机语音端口 19849 正运行另一语言实例，请先结束旧进程后再启动"
-                );
-                Self::stop_process(&mut process).await?;
-            } else {
+            if matches!(self, Self::Chat) || loaded.as_deref() == Some(desired_lang.as_str()) {
                 return Ok("本机服务已就绪");
             }
-        }
-        if let Some(c) = process.as_mut()
-            && c.status()?.is_none()
-        {
+            ensure!(
+                process.is_some(),
+                "本机语音端口 19849 正运行另一语言实例，请先结束旧进程后再启动"
+            );
+            Self::stop_process(&mut process).await?;
+        } else if process.is_some() {
             return Ok("本机服务正在启动");
         }
-        Self::stop_process(&mut process).await?;
-        let dir = self.dir(app);
-        config::prepare_dir(&dir)?;
+        self.ensure_port_free(app).await?;
+        let dir = &local.dir;
+        config::prepare_dir(dir)?;
         config::atomic(
             &dir.join("model_fetch.py"),
             include_bytes!("../runtime/models/model_fetch.py"),
@@ -204,10 +252,7 @@ impl ModelService {
                 include_bytes!("../runtime/models/voice-service.py"),
             )?;
         }
-        match fs::remove_file(dir.join("progress.json")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => (),
-        }
+        Self::clear_progress(dir)?;
         let log = fs::OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -220,8 +265,8 @@ impl ModelService {
             "vorela",
             self.name(),
         ])
-        .current_dir(&dir)
-        .env("VORELA_MODEL_DIR", &dir)
+        .current_dir(dir)
+        .env("VORELA_MODEL_DIR", dir)
         .env("VORELA_MODEL_CACHE", app.dir.join("models"))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -231,35 +276,52 @@ impl ModelService {
             cmd.env("VORELA_VOICE_LANG", &desired_lang);
         }
         ensure!(!app.quit.is_cancelled(), "Vorela 正在退出");
-        let c =
-            crate::process_group::ProcessGroup::spawn(&mut cmd).context("无法启动本机模型服务")?;
+        let c = ProcessGroup::spawn(&mut cmd).context("无法启动本机模型服务")?;
         *process = Some(c);
         Ok("正在启动本机模型，首次使用会下载依赖与权重")
     }
-    /// `{"message"}` for the settings banner, plus `{"progress"}` while the service starts.
-    pub async fn status(self, app: &App) -> Value {
-        let pro = self.process(app).lock().await;
-        if let Some(group) = pro.as_ref() {
-            match group.status() {
-                Ok(Some(status)) => {
-                    let message = format!(
-                        "进程已退出（{status}）。详见数据目录中的 {}.log",
-                        self.name()
-                    );
-                    return json!({"message":message});
-                }
-                Err(error) => {
-                    return json!({"message":format!("无法查询本机模型进程状态：{error}")});
-                }
-                Ok(None) => (),
+    async fn observe(
+        self,
+        app: &App,
+        group: Option<&ProcessGroup>,
+    ) -> io::Result<(bool, Option<String>, Option<ExitStatus>)> {
+        let finished = || {
+            group
+                .map(ProcessGroup::finished_status)
+                .transpose()
+                .map(Option::flatten)
+        };
+        let mut exited = finished()?;
+        loop {
+            let ready = self.ready(app).await;
+            let language = if ready && matches!(self, Self::Voice) {
+                Self::voice_loaded_language(app).await
+            } else {
+                None
+            };
+            if exited.is_none()
+                && let Some(status) = finished()?
+            {
+                // The old service could have supplied either HTTP response before exiting.
+                exited = Some(status);
+                continue;
             }
+            return Ok((ready, language, exited));
         }
-        let starting = pro.is_some();
-        drop(pro);
-        if self.ready(app).await {
+    }
+    pub async fn status(self, app: &App) -> Value {
+        let local = self.instance(app);
+        let slot = local.process.lock().await;
+        let (ready, loaded, exited) = match self.observe(app, slot.as_ref()).await {
+            Ok(observation) => observation,
+            Err(error) => {
+                return json!({"message":format!("无法查询本机模型进程状态：{error}"), "ready":false, "starting":false, "managed":false});
+            }
+        };
+        let managed = slot.is_some() && exited.is_none();
+        if ready {
             if matches!(self, Self::Voice) {
                 let desired = app.config().live_language;
-                let loaded = Self::voice_loaded_language(app).await;
                 let message = match loaded.as_deref() {
                     Some(l) if l == desired && l == "en" => "已就绪（英文 · Willow）",
                     Some(l) if l == desired => "已就绪（中文 · 灵小柔）",
@@ -267,15 +329,24 @@ impl ModelService {
                     Some("zh") => "当前为中文语音，与所选英文环境不一致，请重启本机 MLX",
                     _ => "当前为旧版双语实例，请重启本机 MLX 切换为单语模式",
                 };
-                return json!({"message":message});
+                return json!({"message":message, "ready":loaded.as_deref() == Some(desired.as_str()), "starting":false, "managed":managed});
             }
-            return json!({"message":"已就绪"});
+            return json!({"message":"已就绪","ready":true,"starting":false,"managed":managed});
         }
-        if starting {
-            let progress = startup_progress(&self.dir(app), &self.log(app));
-            json!({"message":"启动中","progress":progress})
+        if managed {
+            let progress = startup_progress(&local.dir, &self.log(app));
+            json!({"message":"启动中","progress":progress,"ready":false,"starting":true,"managed":true})
         } else {
-            json!({"message":"未启动"})
+            let message = exited.map_or_else(
+                || "未启动".into(),
+                |status| {
+                    format!(
+                        "进程已退出（{status}）。详见数据目录中的 {}.log",
+                        self.name()
+                    )
+                },
+            );
+            json!({"message":message,"ready":false,"starting":false,"managed":false})
         }
     }
 }

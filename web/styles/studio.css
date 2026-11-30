@@ -769,3 +769,7 @@ audio {
   cursor: pointer;
   padding-top: 2px;
 }
+
+.desk-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.readiness { margin-top: 12px; }
+.readiness .status-chip { white-space: normal; overflow-wrap: anywhere; }

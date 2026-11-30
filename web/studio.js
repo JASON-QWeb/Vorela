@@ -281,7 +281,7 @@ async function tick(refresh = false) {
     if (document.hidden) monitor.cancel();
     void monitor.sync(v, !document.hidden && !visibleConfig);
     if (document.hidden) return;
-    if (visibleConfig && (refresh || servicesStarting || timer % 6 === 0)) await voiceStatus();
+    if (servicesStarting() || (visibleConfig && (refresh || timer % 6 === 0))) void voiceStatus({ polling: true });
     if (!document.hidden && !poll.signal.aborted && visibleConfig && (refresh || timer % 4 === 0)) void obsStream();
   } catch (e) {
     if (poll.signal.aborted) return;
@@ -783,7 +783,7 @@ if (!token) {
   void tick();
   const errors = [];
   for (const [name, load] of [
-    [t("设置"), loadConfig], [t("舞蹈视频"), loadDances],
+    [t("设置"), () => loadConfig().then(() => voiceStatus())], [t("舞蹈视频"), loadDances],
     [t("演唱曲库"), loadTracks], [t("背景音乐"), loadBgm],
   ]) {
     load().catch(error => {

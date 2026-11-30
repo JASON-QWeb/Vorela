@@ -14,7 +14,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{MethodRouter, get, post, put},
 };
 use bgm_control::{bgm_control, stage_bgm_next};
 use futures_util::StreamExt;
@@ -115,8 +115,8 @@ pub fn routes() -> Router<App> {
         .route("/api/command", post(command))
         .route("/api/reference/{kind}", post(reference))
         .route("/api/preview", post(preview))
-        .route("/api/voice", get(voice).post(launch))
-        .route("/api/model", get(model_status).post(model_start))
+        .route("/api/voice", model_service(services::ModelService::Voice))
+        .route("/api/model", model_service(services::ModelService::Chat))
         .route("/api/preview/reply", post(reply_preview))
         .route("/api/access", get(access))
         .route("/api/frame/{client}/{id}", put(frame))
@@ -347,13 +347,13 @@ async fn media(State(app): S, b: Bytes) -> Api<Json<Value>> {
     speech::enqueue_decoded(&app, &run, epoch, pcm)?;
     Ok(ok())
 }
-async fn voice(State(app): S) -> Json<Value> {
-    Json(services::ModelService::Voice.status(&app).await)
+fn model_service(service: services::ModelService) -> MethodRouter<App> {
+    get(move |State(app): S| async move { Json(service.status(&app).await) })
+        .post(move |State(app): S| async move { service_message(service.launch(&app).await) })
+        .delete(move |State(app): S| async move { service_message(service.stop_user(&app).await) })
 }
-async fn launch(State(app): S) -> Api<Json<Value>> {
-    Ok(Json(
-        json!({"message":services::ModelService::Voice.launch(&app).await?}),
-    ))
+fn service_message(message: Result<&str>) -> Api<Json<Value>> {
+    Ok(Json(json!({"message": message?})))
 }
 async fn access(State(app): S) -> Json<Value> {
     Json(json!({"stage":app.tokens.stage,"ingest":app.tokens.ingest}))
@@ -491,14 +491,6 @@ async fn balance(State(app): S) -> Api<Json<Value>> {
     Ok(Json(vidu::balance(&app).await?))
 }
 
-async fn model_status(State(app): S) -> Json<Value> {
-    Json(services::ModelService::Chat.status(&app).await)
-}
-async fn model_start(State(app): S) -> Api<Json<Value>> {
-    Ok(Json(
-        json!({"message":services::ModelService::Chat.launch(&app).await?}),
-    ))
-}
 async fn reply_preview(State(app): S, Json(q): Json<Words>) -> Api<Response> {
     let line = text(&q.text, 500)?;
     let pcm = speech::preview_reply(&app, line).await?;

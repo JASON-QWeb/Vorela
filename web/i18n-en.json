@@ -859,5 +859,11 @@
   "另一版本的 Vorela 正在运行。请在方便结束当前任务时，在原控制台的「设置」点「退出 Vorela」，然后重新打开此应用。": "Another version of Vorela is running. When you're ready to end that session, choose Quit Vorela in its settings, then reopen this app.",
   "该端口上的 Vorela 使用其他数据目录": "The Vorela instance on this port is using a different data folder",
   "控制台服务意外终止": "The studio service stopped unexpectedly",
-  "同一数据目录已有 Vorela 在运行": "Another Vorela instance is already using this data folder"
+  "同一数据目录已有 Vorela 在运行": "Another Vorela instance is already using this data folder",
+  "停止本机对话": "Stop local chat",
+  "停止本机 MLX": "Stop local MLX",
+  "未就绪": "Not ready",
+  "已停止本机服务": "Local service stopped",
+  "该服务不是由当前 Vorela 启动，请手动关闭对应进程": "This service was started outside this Vorela instance. Stop its process manually.",
+  "本机服务未运行": "Local service is not running"
 }
