@@ -85,10 +85,18 @@ async fn youtube_settings_and_status_version_the_selected_video_together() -> Re
     let app = Inner::new(dir.path().into())?;
     let mut cfg = app.config();
     cfg.live_platform = "youtube".into();
+    let server = TestApi::start(&app).await?;
+    let replace = |settings: &Settings| {
+        server
+            .request(reqwest::Method::PUT, "/api/config")
+            .bearer_auth(&app.tokens.admin)
+            .json(settings)
+            .send()
+    };
     let mut previous = 0;
     for video in ["dQw4w9WgXcQ", "abcdefghijk", "", "dQw4w9WgXcQ"] {
         cfg.youtube_video = video.into();
-        let _ = update(State(app.clone()), Json(cfg.clone())).await.unwrap();
+        replace(&cfg).await?.error_for_status()?;
         let saved = settings(State(app.clone())).await.unwrap();
         let snapshot = status(State(app.clone())).await;
         let generation = saved["youtube_generation"].as_u64().unwrap();
@@ -102,7 +110,7 @@ async fn youtube_settings_and_status_version_the_selected_video_together() -> Re
         }
     }
     cfg.bgm_volume = 72;
-    let _ = update(State(app.clone()), Json(cfg)).await.unwrap();
+    replace(&cfg).await?.error_for_status()?;
     let snapshot = status(State(app)).await;
     assert_eq!(snapshot["youtube_generation"], previous);
     assert_eq!(snapshot["input"], "YouTube 已连接");

@@ -25,6 +25,7 @@ export async function request(path, options = {}) {
     const error = new Error(response.status === 401 ? t("请从 Vorela 应用打开控制台") : body.error ? tr(body.error) : t("请求失败（HTTP {0}）", response.status));
     error.status = response.status;
     error.raw = body.error || "";
+    error.data = body;
     throw error;
   }
   return response;
@@ -119,42 +120,53 @@ function newestConfig(data, request) {
   if (previous && previous.boot_id === data.boot_id) {
     const douyin = (data.douyin_generation ?? 0) - (previous.douyin_generation ?? 0);
     const youtube = (data.youtube_generation ?? 0) - (previous.youtube_generation ?? 0);
-    if (douyin < 0 || youtube < 0 || (douyin === 0 && youtube === 0 && request < latestConfig.request)) {
-      return previous;
-    }
+    const saved = (data.settings.revision?.seq ?? 0) - (previous.settings.revision?.seq ?? 0);
+    if (douyin < 0 || youtube < 0 || saved < 0) return previous;
+    // A request issued first can reach the server after another window's edit.
+    if (douyin === 0 && youtube === 0 && saved === 0 && request < latestConfig.request) return previous;
   }
   latestConfig = { data, request };
   return data;
 }
 
 const formBaseline = new Map();
-const liveNumberDrafts = new Set();
-function displayedValue(field) {
-  return field.type === "checkbox" ? field.checked : String(field.value);
-}
-function fillSettings(fields) {
+const liveInputDrafts = new Set();
+const displayedValue = field => field.type === "checkbox" ? field.checked : String(field.value);
+
+function fillSettings(fields, submitted) {
   const form = el("settings");
   for (const [key, value] of Object.entries(fields)) {
+    if (key === "revision") continue;
     const field = form.elements.namedItem(key);
     if (field?.name !== key) continue;
-    if (liveNumberDrafts.has(key)) {
+    if (field.type === "number" && liveInputDrafts.has(key)) {
       // These settings are integers. Refresh their baseline without assigning to a native edit in progress.
       formBaseline.set(key, String(value));
       continue;
     }
-    if (field.type === "checkbox") field.checked = value;
-    else field.value = Array.isArray(value) ? value.join("\n") : value;
-    // Browsers normalize some assignments, including CRLF in a textarea.
-    formBaseline.set(key, displayedValue(field));
+    const current = displayedValue(field);
+    if (submitted?.get(key) === current) liveInputDrafts.delete(key);
+    const formDraft = submitted?.has(key) && !liveAudio.supports(key) && current !== submitted.get(key);
+    // Measure the normalized server value without disturbing the draft or its caret.
+    const target = formDraft || liveInputDrafts.has(key) ? field.cloneNode(true) : field;
+    if (target.type === "checkbox") target.checked = value;
+    else target.value = Array.isArray(value) ? value.join("\n") : value;
+    const baseline = displayedValue(target);
+    formBaseline.set(key, baseline);
+    if (formDraft && current !== baseline) dirty = true;
+    if (current === baseline) liveInputDrafts.delete(key);
   }
+}
+
+function syncLiveForm(patch) {
+  if (configuration) Object.assign(configuration.settings, patch);
+  fillSettings(patch);
+  onLiveUpdate();
 }
 const liveAudio = liveAudioSaver({
   write: (patch, path) => api(path, patch, "POST", AbortSignal.timeout(8000)),
-  syncForm(patch) {
-    if (configuration) Object.assign(configuration.settings, patch);
-    fillSettings(patch);
-    onLiveUpdate();
-  },
+  syncForm: syncLiveForm,
+  conflict: () => notify(t("字幕设置已在其他窗口更改")),
   unsaved(error) {
     const node = el("liveAudioStatus");
     node.hidden = !error;
@@ -162,14 +174,24 @@ const liveAudio = liveAudioSaver({
   },
 });
 export function pushLiveAudio(patch) {
-  for (const key of Object.keys(patch)) liveNumberDrafts.delete(key);
+  for (const key of Object.keys(patch)) liveInputDrafts.delete(key);
   liveAudio.push(patch);
+}
+export function readLiveControls() {
+  const overlay = liveAudio.overlay();
+  return (values, revision) => {
+    if (!configuration || !values) return;
+    const local = overlay(values, revision);
+    const changes = Object.keys(values).filter(key => key === "subtitles" || !(key in local))
+      .map(key => [key, local[key] ?? values[key]])
+      .filter(([key, value]) => value !== configuration.settings[key]);
+    if (changes.length) syncLiveForm(Object.fromEntries(changes));
+  };
 }
 let dirty = false;
 /** The settings form has edits that were not saved. */
-export const settingsDirty = () => dirty || liveNumberDrafts.size > 0 || liveAudio.hasPending();
-let onUpdate = () => {};
-let onLiveUpdate = () => {};
+export const settingsDirty = () => dirty || liveInputDrafts.size > 0 || liveAudio.hasPending();
+let onUpdate = () => {}, onLiveUpdate = () => {};
 const promptDocs = new Map();
 const promptErrors = new Map();
 const savingKeys = new Set();
@@ -303,14 +325,23 @@ async function loadPrompt(lang, id = configuration.settings.prompt_profile) {
   showPrompt();
 }
 
-export async function loadConfig({ keysOnly = false } = {}) {
+function captureForm(form) {
+  const values = new Map();
+  for (const key of formBaseline.keys()) {
+    const field = form.elements.namedItem(key);
+    if (field) values.set(key, displayedValue(field));
+  }
+  return values;
+}
+
+export async function loadConfig({ keysOnly = false, submitted } = {}) {
   const request = ++configRequests, startedOn = deskBoot;
   const overlay = liveAudio.overlay();
   const response = await api("/api/config");
   if (!acceptDeskBoot(startedOn, response.boot_id)) {
     // On first load a different boot may have answered the other request first.
     if (startedOn !== deskBoot && (!retiredBoots.has(response.boot_id) || configuration?.boot_id !== deskBoot)) {
-      return loadConfig({ keysOnly });
+      return loadConfig({ keysOnly, submitted });
     }
     return configuration;
   }
@@ -322,14 +353,15 @@ export async function loadConfig({ keysOnly = false } = {}) {
     return configuration;
   }
   lastFormLoad = Math.max(lastFormLoad, request);
-  Object.assign(d.settings, overlay());
+  Object.assign(d.settings, overlay(d.settings, d.subtitle_revision));
   const profileChanged = d.settings.prompt_profile !== configuration?.settings.prompt_profile;
   configuration = d;
   dirty = false;
+  const form = el("settings");
   formBaseline.clear();
-  fillSettings(d.settings);
-  syncLanguageUI(d.settings.live_language || "zh");
-  syncPlatformUI(d.settings.live_platform);
+  fillSettings(d.settings, submitted);
+  syncLanguageUI(form.elements.namedItem("live_language")?.value || d.settings.live_language || "zh");
+  syncPlatformUI(form.elements.namedItem("live_platform")?.value || d.settings.live_platform);
   if (profileChanged) {
     promptDocs.clear();
     promptErrors.clear();
@@ -552,20 +584,18 @@ export function setupConfig(updated, liveUpdated = () => {}) {
   onLiveUpdate = liveUpdated;
   el("settings").addEventListener("submit", (e) => e.preventDefault());
   el("settings").addEventListener("input", ({ target }) => {
-    if (target.type === "number" && liveAudio.supports(target.name)) liveNumberDrafts.add(target.name);
-    else if (!liveAudio.supports(target.name) || !target.validity.valid) dirty = true;
+    if (liveAudio.supports(target.name)) liveInputDrafts.add(target.name);
+    else dirty = true;
   });
   el("settings").addEventListener("focusout", ({ target }) => {
     // Returning to the original value can end a native edit without a change event.
-    if (configuration && target.validity?.valid && liveNumberDrafts.delete(target.name)) {
+    if (configuration && target.type === "number" && target.validity?.valid && liveInputDrafts.delete(target.name)) {
       target.value = configuration.settings[target.name];
     }
   });
   el("settings").addEventListener("change", ({ target }) => {
     if (!configuration || !liveAudio.supports(target.name) || !target.validity.valid) return;
-    let value = target.value;
-    if (target.type === "checkbox") value = target.checked;
-    else if (target.type === "number") value = Number(value);
+    const value = target.type === "checkbox" ? target.checked : target.type === "number" ? Number(target.value) : target.value;
     pushLiveAudio({ [target.name]: value });
   });
   el("liveLanguage")?.addEventListener("change", (e) => syncLanguageUI(e.target.value));
@@ -589,12 +619,14 @@ export function setupConfig(updated, liveUpdated = () => {}) {
   action("save", async () => {
     const form = el("settings");
     if (!form.reportValidity()) return;
+    const prevLang = configuration.settings.live_language;
+    const submitted = captureForm(form);
     const changes = editedSettings(form, configuration.settings);
     await liveAudio.saveSettings(changes, patch => api("/api/config", patch, "PATCH"));
-    await loadConfig();
+    await loadConfig({ submitted });
     await voiceStatus();
     notify(
-      changes.live_language
+      changes.live_language && prevLang !== changes.live_language
         ? t("已切换直播语言环境，旧语言语音服务已停止，请点击「启动本机 MLX」加载新语言")
         : t("设置已保存"),
     );

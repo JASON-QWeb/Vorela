@@ -1,4 +1,4 @@
-use super::{Api, S, ok, save_settings, settings, update};
+use super::{Api, S, ok, save_settings, settings};
 use crate::{
     config,
     media::{Media, Part},
@@ -8,6 +8,8 @@ use anyhow::Context;
 use axum::{
     Json, Router,
     extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -23,15 +25,50 @@ pub(super) fn routes() -> Router<App> {
         .route("/api/live-controls", post(live_controls))
 }
 
+#[derive(Deserialize)]
+#[serde(try_from = "Map<String, Value>")]
+struct Replacement {
+    revision: Option<Value>,
+    settings: config::Settings,
+}
+
+impl TryFrom<Map<String, Value>> for Replacement {
+    type Error = serde_json::Error;
+    fn try_from(mut fields: Map<String, Value>) -> Result<Self, Self::Error> {
+        let revision = fields.remove("revision");
+        let settings = serde_json::from_value(Value::Object(fields))?;
+        Ok(Self { revision, settings })
+    }
+}
+
+async fn update(State(app): S, Json(replacement): Json<Replacement>) -> Api<Response> {
+    let _g = app.gate.lock().await;
+    if let Some(revision) = replacement.revision
+        && revision != app.settings_revision()
+    {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"设置已在其他窗口更改，请重新加载后再保存"})),
+        )
+            .into_response());
+    }
+    Ok(
+        save_settings(&app, &app.config(), replacement.settings, true)
+            .await?
+            .into_response(),
+    )
+}
+
 async fn patch_settings(State(app): S, Json(fields): Json<Map<String, Value>>) -> Api<Json<Value>> {
     let _g = app.gate.lock().await;
     let previous = app.config();
     let mut full = json!(&previous);
+    let subtitle_edit = fields.contains_key("subtitles");
     for (key, value) in fields {
         full[key] = value;
     }
     let cfg = serde_json::from_value(full).context("设置字段无效")?;
-    save_settings(&app, &previous, cfg).await
+    save_settings(&app, &previous, cfg, subtitle_edit).await
 }
 
 #[derive(Deserialize)]
@@ -43,24 +80,61 @@ struct LiveControlsUpdate {
     auto_thank_gifts: Option<bool>,
     auto_sing: Option<bool>,
     song_requests: Option<bool>,
+    subtitles: Option<bool>,
+    subtitle_revision: Option<Value>,
+    edit_id: Option<uuid::Uuid>,
 }
 
-async fn live_controls(State(app): S, Json(q): Json<LiveControlsUpdate>) -> Api<Json<Value>> {
+async fn live_controls(State(app): S, Json(q): Json<LiveControlsUpdate>) -> Api<Response> {
     let _g = app.gate.lock().await;
     let mut cfg = app.config();
+    let mut policy_edited = q.audience_mode.is_some();
     if let Some(mode) = q.audience_mode {
         cfg.audience_mode = mode;
     }
-    cfg.auto_welcome = q.auto_welcome.unwrap_or(cfg.auto_welcome);
-    cfg.welcome_joins = q.welcome_joins.unwrap_or(cfg.welcome_joins);
-    cfg.auto_thank_gifts = q.auto_thank_gifts.unwrap_or(cfg.auto_thank_gifts);
-    cfg.auto_sing = q.auto_sing.unwrap_or(cfg.auto_sing);
-    cfg.song_requests = q.song_requests.unwrap_or(cfg.song_requests);
-    cfg.validate()?;
-    config::write_json(&app.dir.join("settings.json"), &cfg)?;
-    let _admission = Media::lock(&app);
-    app.set_config(cfg);
-    Ok(ok())
+    for (field, edit) in [
+        (&mut cfg.auto_welcome, q.auto_welcome),
+        (&mut cfg.welcome_joins, q.welcome_joins),
+        (&mut cfg.auto_thank_gifts, q.auto_thank_gifts),
+        (&mut cfg.auto_sing, q.auto_sing),
+        (&mut cfg.song_requests, q.song_requests),
+    ] {
+        if let Some(value) = edit {
+            *field = value;
+            policy_edited = true;
+        }
+    }
+    let enabled = q.subtitles.unwrap_or(cfg.subtitles);
+    let changed = cfg.subtitles != enabled;
+    if q.subtitles.is_some()
+        && q.subtitle_revision
+            .is_some_and(|revision| revision != app.subtitle_revision())
+    {
+        return Ok((StatusCode::CONFLICT, Json(json!({
+            "error":"字幕设置已在其他窗口更改", "subtitles":cfg.subtitles, "subtitle_revision":app.subtitle_revision()
+        }))).into_response());
+    }
+    if !policy_edited && q.subtitles.is_none() {
+        return Ok(ok().into_response());
+    }
+    cfg.subtitles = enabled;
+    if policy_edited || changed {
+        cfg.validate()?;
+        config::write_json(&app.dir.join("settings.json"), &cfg)?;
+    }
+    let mut media = Media::lock(&app);
+    app.commit_config(
+        cfg,
+        q.subtitles
+            .map(|_| q.edit_id.unwrap_or_else(uuid::Uuid::new_v4)),
+    );
+    if changed {
+        media.changed(&[Part::Subtitle]);
+    }
+    Ok(
+        Json(json!({"ok":true,"subtitles":enabled,"subtitle_revision":app.subtitle_revision()}))
+            .into_response(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -135,7 +209,7 @@ mod tests {
         let edit_form = |body| call(Method::PATCH, "config", admin, body);
         *lock(&app.run) = Some(Run::new().0);
         app.phase("live", "");
-        let controls = json!({"audience_mode":"reply", "auto_thank_gifts":false,
+        let controls = json!({"subtitles":true, "audience_mode":"reply", "auto_thank_gifts":false,
             "auto_welcome":false, "welcome_joins":false, "song_requests":true, "auto_sing":false});
         let forbidden = controls_for(&app.tokens.stage, controls.clone()).await?;
         assert_eq!(forbidden.status(), StatusCode::UNAUTHORIZED);
@@ -147,8 +221,18 @@ mod tests {
         for (key, value) in controls.as_object().unwrap() {
             assert_eq!(&saved[key], value);
         }
+        let status: Value = app
+            .http
+            .get(format!("http://127.0.0.1:{port}/api/status"))
+            .bearer_auth(admin)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(status["live_controls"], controls);
         for invalid in [
-            json!({"audience_mode":"invalid", "auto_welcome":true}),
+            json!({"audience_mode":"invalid", "auto_welcome":true, "subtitles":false}),
             json!({"auto_sing":"false"}),
             json!({"max_minutes":10}),
         ] {
@@ -178,6 +262,7 @@ mod tests {
         assert_eq!(json!(app.config()), saved);
         assert_eq!(saved["audience_mode"], "read");
         assert_eq!(saved["auto_thank_gifts"], false);
+        assert_eq!(saved["subtitles"], true);
         assert_eq!(saved["max_minutes"], 42);
         assert_eq!(saved["song_volume"], 37);
         server.abort();

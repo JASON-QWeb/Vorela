@@ -2,6 +2,7 @@ use crate::{
     audience,
     audio::checked,
     config::{self, Settings, key, now},
+    media::{Media, Part},
     speech,
     state::{App, View, lock},
     vidu,
@@ -149,10 +150,10 @@ impl Run {
     }
 
     fn request_stop(&self, app: &App, reason: StopReason) {
-        self.stop_locked(app, reason, &crate::media::Media::lock(app));
+        self.stop_locked(app, reason, &mut Media::lock(app));
     }
 
-    fn stop_locked(&self, app: &App, reason: StopReason, _media: &crate::media::Media<'_>) {
+    fn stop_locked(&self, app: &App, reason: StopReason, media: &mut Media<'_>) {
         if self.stop_reason.set(reason).is_err() {
             return;
         }
@@ -167,6 +168,7 @@ impl Run {
         if let Some(message) = message {
             app.phase("stopping", "正在结束云端会话");
             app.event("连线", message);
+            media.changed(&[Part::Subtitle]);
         }
         self.stop.cancel();
     }
@@ -194,7 +196,7 @@ fn begin_run(app: &App, run: &Arc<Run>, cfg: &Settings, keep_events: bool) -> Re
             &json!({"started":started,"id":null,"owner":run.journal_owner}),
         )
     })?;
-    let mut media = crate::media::Media::lock(app);
+    let mut media = Media::lock(app);
     lock(&app.seen).clear();
     lock(&app.screen).tone = None;
     let mut view = lock(&app.view);
@@ -219,13 +221,13 @@ fn begin_run(app: &App, run: &Arc<Run>, cfg: &Settings, keep_events: bool) -> Re
     };
     drop(view);
     *lock(&app.run) = Some(run.clone());
-    media.changed(&[crate::media::Part::Bgm]);
+    media.changed(&[Part::Bgm, Part::Subtitle]);
     Ok(clock)
 }
 
 async fn release_run(core: &App) {
     let _g = core.gate.lock().await;
-    let mut media = crate::media::Media::lock(core);
+    let mut media = Media::lock(core);
     {
         let mut sc = lock(&core.screen);
         sc.rtc = None;
@@ -237,14 +239,14 @@ async fn release_run(core: &App) {
         if v.ended == 0 {
             v.finish_timing(now());
         }
-        v.subtitle.clear();
+        v.set_subtitle(String::new(), 0);
         v.pending = 0;
         v.choreo = false;
         v.voice_busy = false;
         v.singing = false;
         v.current_song.clear();
     }
-    media.changed(&[crate::media::Part::Song, crate::media::Part::Bgm]);
+    media.changed(&[Part::Song, Part::Bgm, Part::Subtitle]);
     if let Some(run) = lock(&core.run).take() {
         crate::dance::gifts::discard(core, &run, false);
     }
@@ -323,11 +325,11 @@ async fn dispatch_create<F: Future>(
     // Serialize the first poll (dispatch) with stop. After dispatch we must receive the ID
     // even if stopped, so lifecycle can close the session or keep its recovery journal.
     let first_poll = {
-        let media = crate::media::Media::lock(app);
+        let mut media = Media::lock(app);
         if app.quit.is_cancelled() {
-            run.stop_locked(app, StopReason::Shutdown, &media);
+            run.stop_locked(app, StopReason::Shutdown, &mut media);
         } else if Instant::now() >= clock.deadline() {
-            run.stop_locked(app, StopReason::TimeLimit(clock.minutes), &media);
+            run.stop_locked(app, StopReason::TimeLimit(clock.minutes), &mut media);
         }
         if run.stop.is_cancelled() {
             return None;
@@ -385,8 +387,12 @@ async fn lifecycle(
     };
     r.request_stop(app, StopReason::Lifecycle);
     collector.shutdown().await;
-    lock(&app.screen).rtc = None;
-    app.phase("stopping", "正在核对云端结束状态");
+    {
+        let mut media = Media::lock(app);
+        lock(&app.screen).rtc = None;
+        app.phase("stopping", "正在核对云端结束状态");
+        media.changed(&[Part::Subtitle]);
+    }
     if !cause.is_empty() {
         app.event("连线", cause);
     }
@@ -432,7 +438,7 @@ async fn connected(
 }
 
 fn connection_lost(app: &App, run: &Run, error: &anyhow::Error, retry: bool) -> bool {
-    let mut media = crate::media::Media::lock(app);
+    let mut media = Media::lock(app);
     if run.stop.is_cancelled() {
         return false;
     }
@@ -510,14 +516,14 @@ pub async fn recover(app: &App, manual: bool) -> Result<()> {
     finish(app, &k, id).await
 }
 pub fn stop(app: &App) -> Result<()> {
-    let media = crate::media::Media::lock(app);
+    let mut media = Media::lock(app);
     let r = lock(&app.run).clone().context("当前没有云端会话")?;
     let reason = if app.quit.is_cancelled() {
         StopReason::Shutdown
     } else {
         StopReason::Operator
     };
-    r.stop_locked(app, reason, &media);
+    r.stop_locked(app, reason, &mut media);
     crate::dance::gifts::discard(app, &r, false);
     Ok(())
 }

@@ -159,6 +159,81 @@ class StudioControls(unittest.TestCase):
         self.assertEqual(self.local_api("config")["settings"]["song_volume"], 47)
         self.assertEqual(json.loads(self.settings_file.read_text())["song_volume"], 47)
 
+    def test_concurrent_caption_and_settings_changes_preserve_a_focused_audio_draft(self):
+        self.configure(live_platform="other", subtitles=False, max_minutes=7, song_volume=37)
+        page, desk = self.page, self.other_desk()
+        page.reload()
+        page.get_by_role("button", name="设置", exact=True).click()
+        minutes, volume = page.locator("[name=max_minutes]"), page.locator("[name=song_volume]")
+        expect(minutes).to_have_value("7")
+        minutes.fill("11")
+        held = []
+        page.route("**/api/config", lambda r: held.append(r) if r.request.method == "PATCH" else r.continue_())
+        with page.expect_request(lambda r: r.url.endswith("/api/config") and r.method == "PATCH"):
+            page.locator("#save").click()
+        self.assertEqual(held[0].request.post_data_json, {"max_minutes": 11})
+        volume.fill("047")
+
+        with desk.expect_response("**/api/audio-live") as other_audio:
+            desk.locator("#liveSongVol").press("ArrowRight")
+        self.assertEqual(other_audio.value.request.post_data_json, {"song_volume": 38})
+        caption = desk.get_by_role("button", name="舞台字幕", exact=True)
+        with desk.expect_response("**/api/live-controls") as enabled:
+            caption.click()
+        self.assertTrue(enabled.value.ok)
+        self.assertTrue(enabled.value.json()["subtitles"])
+        expect(page.locator("[name=subtitles]")).to_be_checked()
+        held.pop().continue_()
+        expect(page.locator("#save")).not_to_have_attribute("aria-busy", "true")
+        expect(volume).to_be_focused()
+        expect(volume).to_have_value("047")
+        before = self.local_api("config")["settings"]
+        self.assertEqual((before["song_volume"], before["subtitles"], before["max_minutes"]), (38, True, 11))
+        with page.expect_response("**/api/audio-live") as committed:
+            volume.press("Tab")
+        self.assertEqual(committed.value.request.post_data_json, {"song_volume": 47})
+        self.assertTrue(committed.value.ok)
+        saved = json.loads(self.settings_file.read_text())
+        self.assertEqual((saved["song_volume"], saved["subtitles"], saved["max_minutes"]), (47, True, 11))
+        desk.reload()
+        expect(desk.locator("#liveSongVol")).to_have_value("47")
+        expect(caption).to_have_attribute("aria-pressed", "true")
+        caption.click()
+        expect(page.locator("[name=subtitles]")).not_to_be_checked()
+
+    def test_late_full_refresh_uses_the_latest_saved_settings_after_a_key_refresh(self):
+        self.configure(live_platform="other", max_minutes=7)
+        self.addCleanup(self.local_api, "key/vidu", "PUT", {"value": ""})
+        page, other = self.page, self.other_desk()
+        page.reload()
+        for window in [page, other]:
+            window.get_by_role("button", name="设置", exact=True).click()
+            expect(window.locator("[name=max_minutes]")).to_have_value("7")
+        held = []
+
+        def delay_first_read(route):
+            if route.request.method == "GET" and not held:
+                held.append(route)
+            else:
+                route.continue_()
+
+        page.route("**/api/config", delay_first_read)
+        minutes = page.locator("[name=max_minutes]")
+        minutes.fill("8")
+        with page.expect_request(lambda r: r.url.endswith("/api/config") and r.method == "GET"):
+            page.locator("#save").click()
+        key = page.locator("#key-vidu")
+        key.fill(secrets.token_urlsafe())
+        key.press("Enter")
+        expect(page.locator("#notice")).to_have_text("凭据已保存")
+        other.locator("[name=max_minutes]").fill("9")
+        other.locator("#save").click()
+        expect(other.locator("#notice")).to_have_text("设置已保存")
+        # The earlier request reaches the server last and sees the other desk's commit.
+        held[0].continue_()
+        expect(page.locator("#save")).not_to_have_attribute("aria-busy", "true")
+        expect(minutes).to_have_value("9")
+
     def test_play_selected_bgm_after_next_and_filter(self):
         page = self.page
         page.locator("#addBgm").set_input_files([audio_file("Funk"), audio_file("Glass")])

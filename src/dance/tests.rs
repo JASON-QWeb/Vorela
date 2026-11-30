@@ -96,6 +96,9 @@ fn change(events: &mut broadcast::Receiver<Value>, dancing: bool) -> Value {
     let bgm = events.try_recv().unwrap();
     assert_eq!(bgm["event"], "bgm_state");
     assert_eq!(bgm["bgm"]["paused_for_dance"], dancing);
+    let subtitle = events.try_recv().unwrap();
+    assert_eq!(subtitle["event"], "subtitle_state");
+    assert_eq!(subtitle["media_version"], event["media_version"]);
     event["dance"].clone()
 }
 

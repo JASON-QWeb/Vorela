@@ -195,7 +195,10 @@
             <section class="bento-cell cell-composer" aria-labelledby="h-composer">
               <div class="cell-top">
                 <h2 id="h-composer">插入指令</h2>
-                <button id="interrupt" class="cut" disabled>打断播出</button>
+                <div class="desk-chips">
+                  <button type="button" id="resetPose" class="btn-chip" disabled>姿态复位</button>
+                  <button id="interrupt" class="cut" disabled>打断播出</button>
+                </div>
               </div>
 
               <div class="composer-body">
@@ -273,6 +276,8 @@
                 <button type="button" class="btn-chip" data-live-control="song_requests" aria-pressed="false" disabled>弹幕点歌</button>
                 <button type="button" class="btn-chip" data-live-control="auto_welcome" aria-pressed="false" disabled>定时欢迎</button>
                 <button type="button" class="btn-chip" data-live-control="welcome_joins" aria-pressed="false" disabled>进房欢迎</button>
+                <button type="button" class="btn-chip" data-live-control="subtitles" aria-pressed="false" disabled>舞台字幕</button>
+                <button type="button" class="btn-chip" id="toggleChoreo" aria-pressed="false" disabled>自动编排</button>
               </div>
             </section>
             <section class="bento-cell" aria-labelledby="h-inbox">

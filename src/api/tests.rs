@@ -4,6 +4,7 @@ use std::time::Duration;
 
 mod model_services;
 mod session_status;
+mod stage_controls;
 
 struct TestApi {
     base: String,
@@ -547,6 +548,7 @@ async fn stage_recovers_current_media_and_discards_stale_deltas_after_lag() {
     assert_eq!(prepare["event"], "song_prepare");
     assert_eq!(prepare["playback_id"], "performance");
     assert_eq!(prepare["elapsed_ms"], 0);
+    assert_eq!(next_event(&mut events).await["event"], "subtitle_state");
 
     {
         let mut s = lock(&app.screen);
@@ -568,6 +570,7 @@ async fn stage_recovers_current_media_and_discards_stale_deltas_after_lag() {
     assert_eq!(play["track_id"], "track");
     assert_eq!(play["volume"], 0.75);
     assert!(play["elapsed_ms"].as_u64().unwrap() >= 4000);
+    assert_eq!(next_event(&mut events).await["event"], "subtitle_state");
     let _ = audio_live(
         State(app.clone()),
         Json(serde_json::from_value(json!({"song_volume":50})).unwrap()),

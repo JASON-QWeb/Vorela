@@ -908,5 +908,12 @@
   "未就绪": "Not ready",
   "已停止本机服务": "Local service stopped",
   "该服务不是由当前 Vorela 启动，请手动关闭对应进程": "This service was started outside this Vorela instance. Stop its process manually.",
-  "本机服务未运行": "Local service is not running"
+  "本机服务未运行": "Local service is not running",
+  "舞台字幕": "Stage captions",
+  "设置已在其他窗口更改，请重新加载后再保存": "Settings changed in another window. Reload before saving.",
+  "字幕设置已在其他窗口更改": "Caption settings changed in another window.",
+  "自动编排": "Choreography",
+  "舞台显示实时字幕": "Show live captions on Stage",
+  "自动动作编排": "Automatic choreography",
+  "请求姿态复位": "Pose reset requested"
 }

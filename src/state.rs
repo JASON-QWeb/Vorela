@@ -81,7 +81,10 @@ pub struct View {
     pub estimate_cny_per_minute: Option<f64>,
     pub ended: u64,
     pub subtitle: String,
+    pub subtitle_id: Option<uuid::Uuid>,
     pub subtitle_until: u64,
+    #[serde(skip)]
+    pub(crate) subtitle_deadline: Option<Instant>,
     pub metrics: Metrics,
     pub events: VecDeque<Event>,
     pub events_seq: u64,
@@ -136,6 +139,27 @@ impl View {
     fn invalidate_youtube(&mut self) {
         self.youtube_generation += 1;
         self.input.clear();
+    }
+
+    pub fn set_subtitle(&mut self, text: String, ms: u64) {
+        if text.is_empty() {
+            self.subtitle_id = None;
+            self.subtitle_until = 0;
+            self.subtitle_deadline = None;
+        } else {
+            self.subtitle_id = Some(uuid::Uuid::new_v4());
+            self.subtitle_until = now() + ms;
+            self.subtitle_deadline = Some(Instant::now() + std::time::Duration::from_millis(ms));
+        }
+        self.subtitle = text;
+    }
+
+    pub fn subtitle_ttl_ms(&self) -> u64 {
+        self.subtitle_deadline.map_or(0, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64
+        })
     }
 
     pub fn clear_events(&mut self) {
@@ -284,6 +308,7 @@ pub struct Inner {
     pub tokens: Tokens,
     pub conf: Mutex<Settings>,
     pub config_changed: tokio::sync::watch::Sender<u64>,
+    subtitle_revision: Mutex<(u64, Option<uuid::Uuid>)>,
     pub prompts: prompt_store::Store,
     pub view: Mutex<View>,
     pub screen: Mutex<Screen>,
@@ -310,6 +335,7 @@ pub struct Inner {
     pub on_air: tokio::sync::RwLock<()>,
     pub dance_changed: tokio::sync::Notify,
     pub boot_id: String,
+    pub boot_time: Instant,
 }
 pub type App = Arc<Inner>;
 impl Inner {
@@ -332,6 +358,7 @@ impl Inner {
         Ok(Arc::new(Self {
             conf: Mutex::new(conf),
             config_changed: tokio::sync::watch::channel(0).0,
+            subtitle_revision: Mutex::default(),
             prompts,
             tokens: Tokens::load(&dir)?,
             tracks: Catalog::new(dir.join("tracks.json")),
@@ -368,6 +395,7 @@ impl Inner {
             on_air: Default::default(),
             dance_changed: Default::default(),
             boot_id: uuid::Uuid::new_v4().to_string(),
+            boot_time: Instant::now(),
         }))
     }
     pub fn notify_stage(&self, payload: Value) {
@@ -385,22 +413,37 @@ impl Inner {
         (cfg.clone(), view.douyin_generation, view.youtube_generation)
     }
     pub fn set_config(&self, settings: Settings) {
-        {
-            let mut cfg = lock(&self.conf);
-            let mut view = lock(&self.view);
-            let platform_changed = cfg.live_platform != settings.live_platform;
-            if platform_changed
-                || cfg.douyin_room != settings.douyin_room
-                || cfg.douyin_port != settings.douyin_port
-                || cfg.douyin_program != settings.douyin_program
-            {
-                view.invalidate_douyin();
-            }
-            if platform_changed || cfg.youtube_video != settings.youtube_video {
-                view.invalidate_youtube();
-            }
-            *cfg = settings;
+        self.commit_config(settings, None);
+    }
+    /// Read these tokens while holding conf (snapshot) or gate (writer).
+    pub fn settings_revision(&self) -> Value {
+        serde_json::json!({"boot": self.boot_id, "seq": *self.config_changed.borrow()})
+    }
+    pub fn subtitle_revision(&self) -> Value {
+        let (seq, edit) = *lock(&self.subtitle_revision);
+        serde_json::json!({"boot": self.boot_id, "seq": seq, "edit": edit})
+    }
+    pub fn commit_config(&self, settings: Settings, subtitle_edit: Option<uuid::Uuid>) {
+        let mut cfg = lock(&self.conf);
+        if subtitle_edit.is_some() || settings.subtitles != cfg.subtitles {
+            // Even an explicit Off that already matches fences an On still in transit.
+            let mut revision = lock(&self.subtitle_revision);
+            revision.0 += 1;
+            revision.1 = subtitle_edit;
         }
+        let mut view = lock(&self.view);
+        let platform_changed = cfg.live_platform != settings.live_platform;
+        if platform_changed
+            || cfg.douyin_room != settings.douyin_room
+            || cfg.douyin_port != settings.douyin_port
+            || cfg.douyin_program != settings.douyin_program
+        {
+            view.invalidate_douyin();
+        }
+        if platform_changed || cfg.youtube_video != settings.youtube_video {
+            view.invalidate_youtube();
+        }
+        *cfg = settings;
         self.config_changed.send_modify(|v| *v += 1);
     }
     pub fn store_key(&self, name: &str, value: &str) -> Result<()> {
@@ -417,6 +460,9 @@ impl Inner {
     }
     pub fn phase(&self, phase: &str, message: &str) {
         let mut v = lock(&self.view);
+        if phase != "live" {
+            v.set_subtitle(String::new(), 0);
+        }
         v.phase = phase.into();
         v.message = message.into();
     }
@@ -478,8 +524,8 @@ impl Inner {
         if let Some(run) = run {
             v.pending = v.pending.saturating_add(lock(&run.dance_gifts).pending());
         }
-        if v.subtitle_until < now() {
-            v.subtitle.clear();
+        if v.subtitle_ttl_ms() == 0 {
+            v.set_subtitle(String::new(), 0);
         }
         v
     }

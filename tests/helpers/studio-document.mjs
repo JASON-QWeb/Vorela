@@ -12,6 +12,7 @@ export function studioDocument() {
       querySelectorAll(selector) { return this.children.filter(child => child.tag === selector); },
       setAttribute: (key, value) => attrs.set(key, value), getAttribute: key => attrs.get(key),
       removeAttribute(key) { attrs.delete(key); delete this[key]; },
+      cloneNode() { return { ...this }; },
       append(...children) { this.children.push(...children); }, add(option) { this.options.push(option); },
       replaceChildren() { this.children = []; this.options = []; this.paints++; },
       addEventListener(name, fn) {

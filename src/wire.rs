@@ -23,6 +23,7 @@ pub mod queue;
 
 pub enum Command {
     Signal(u8, Value),
+    ChoreoAction(watch::Receiver<bool>, Value),
     Audio(Bytes),
     Line(String, u64),
     GiftAudio {
@@ -67,6 +68,11 @@ impl Link {
         let msg =
             json!({"type":t,"live_id":self.id,"conn_id":self.conn,"seq_id":self.seq,"payload":p});
         self.write(Message::Text(msg.to_string().into())).await
+    }
+    async fn action(&mut self, app: &App, body: Value) -> Result<()> {
+        self.signal(9, body).await?;
+        lock(&app.view).metrics.actions_sent += 1;
+        Ok(())
     }
     async fn hangup(&mut self) -> Result<()> {
         self.signal(5, json!({"hangup":{"hangup_reason":"client_hangup"}}))
@@ -180,12 +186,15 @@ async fn packet(l: &mut Link, app: &App, run: &Run, p: Packet) -> Result<()> {
             }
             lock(&app.view).metrics.pcm_bytes += n;
         }
-        Command::Signal(t, v) => {
-            l.signal(t, v).await?;
-            if t == 9 {
-                lock(&app.view).metrics.actions_sent += 1;
+        Command::Signal(9, v) => l.action(app, v).await?,
+        Command::ChoreoAction(enabled, v) => {
+            // The receiver belongs to the enable interval that queued this action.
+            // An Off/On cycle also invalidates a packet deferred during a dance.
+            if !enabled.has_changed().unwrap_or(true) {
+                l.action(app, v).await?;
             }
         }
+        Command::Signal(t, v) => l.signal(t, v).await?,
         Command::Audio(b) => {
             let n = b.len() as u64;
             l.write(Message::Binary(b)).await?;
@@ -195,9 +204,12 @@ async fn packet(l: &mut Link, app: &App, run: &Run, p: Packet) -> Result<()> {
             if !s.is_empty() {
                 l.signal(10, text_msg(&s)).await?;
             }
-            let mut v = lock(&app.view);
-            v.subtitle = s;
-            v.subtitle_until = now() + ms + 300;
+            let mut media = crate::media::Media::lock(app);
+            if *run.epoch.borrow() != p.epoch || run.stop.is_cancelled() || app.is_dancing() {
+                return Ok(());
+            }
+            lock(&app.view).set_subtitle(s, ms + 300);
+            media.changed(&[crate::media::Part::Subtitle]);
         }
     }
     Ok(())
@@ -343,6 +355,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_current_opted_in_wire_lines_are_published_to_stage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = crate::state::Inner::new(dir.path().into())?;
+        let (run, _rx) = Run::new();
+        *lock(&app.run) = Some(run.clone());
+        app.phase("live", "");
+        lock(&app.view).live_id = "session".into();
+        let (mut link, _peer) = local_socket().await?;
+        let mut events = app.stage_tx.subscribe();
+        let line = |text: &str, epoch| Packet {
+            epoch,
+            cmd: Command::Line(text.into(), 4000),
+        };
+        send_on_air(&mut link, &app, &run, line("private", 0)).await?;
+        let off = events.try_recv()?;
+        assert_eq!(off["event"], "subtitle_state");
+        assert_eq!(off["subtitle"], "");
+        assert_eq!(off["subtitle_until"], 0);
+
+        lock(&app.conf).subtitles = true;
+        send_on_air(&mut link, &app, &run, line("on air", 0)).await?;
+        let on = events.try_recv()?;
+        assert_eq!(on["live_id"], "session");
+        assert_eq!(on["subtitle"], "on air");
+        assert_eq!(on["subtitle_until"], lock(&app.view).subtitle_until);
+        assert!((1..=4300).contains(&on["subtitle_ttl_ms"].as_u64().unwrap()));
+        crate::speech::interrupt(&app)?;
+        let clear = events.try_recv()?;
+        assert_eq!(clear["subtitle"], "");
+        assert_eq!(clear["subtitle_until"], 0);
+        assert!(clear["media_version"].as_u64() > on["media_version"].as_u64());
+        // An in-flight signal may finish its socket write after the interrupt.
+        packet(&mut link, &app, &run, line("stale", 0)).await?;
+        assert!(events.try_recv().is_err());
+        assert!(lock(&app.view).subtitle.is_empty());
+        send_on_air(&mut link, &app, &run, line("", 1)).await?;
+        assert_eq!(events.try_recv()?["subtitle_ttl_ms"], 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replacement_socket_sends_the_interrupt_missed_while_disconnected() -> Result<()> {
         let (mut link, mut server) = local_socket().await?;
         let (epoch, mut initial) = watch::channel(0);
@@ -385,19 +438,30 @@ mod tests {
         Ok((url, id, service))
     }
 
+    async fn next_choreo(run: &Run, rx: &mut queue::Receiver) -> Result<Packet> {
+        run.next_action
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        timeout(Duration::from_secs(2), rx.recv())
+            .await?
+            .context("worker stopped")
+    }
+
     #[tokio::test]
-    async fn action_and_audio_queued_before_dance_wait_at_the_actual_socket() -> Result<()> {
+    async fn a_dance_defers_manual_actions_and_audio_but_drops_disabled_choreography() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let app = crate::state::Inner::new(dir.path().into())?;
         let (run, mut rx) = Run::new();
         let (url, id, service) = dance_stage(&app).await?;
         let (mut link, mut server) = local_socket().await?;
-        run.wire
-            .send(Packet {
-                epoch: 0,
-                cmd: Command::Signal(9, text_msg("wave")),
-            })
-            .await?;
+        *lock(&app.run) = Some(run.clone());
+        app.phase("live", "");
+        lock(&app.conf).actions = vec!["automatic".into()];
+        crate::choreo::enable(&app, true)?;
+        let worker = tokio::spawn(crate::choreo::worker(app.clone(), run.clone()));
+        let first = next_choreo(&run, &mut rx.wire).await?;
+        let second = next_choreo(&run, &mut rx.wire).await?;
+        crate::session::signal(&app, 9, text_msg("manual"))?;
         run.wire
             .send(Packet {
                 epoch: 0,
@@ -409,7 +473,8 @@ mod tests {
             .send()
             .await?
             .error_for_status()?;
-        let mut deferred = Vec::new();
+        let first = send_on_air(&mut link, &app, &run, first).await?.unwrap();
+        let mut deferred = vec![send_on_air(&mut link, &app, &run, second).await?.unwrap()];
         for _ in 0..2 {
             let packet = rx.wire.recv().await.unwrap();
             deferred.push(send_on_air(&mut link, &app, &run, packet).await?.unwrap());
@@ -420,22 +485,33 @@ mod tests {
                 .is_err()
         );
         let playback = lock(&app.screen).dance.as_ref().unwrap().id;
+        crate::choreo::enable(&app, false)?;
         app.http
             .post(format!("{url}/stop/{playback}"))
             .send()
             .await?
             .error_for_status()?;
+        send_on_air(&mut link, &app, &run, first).await?;
+        assert_eq!(link.seq, 0);
+        crate::choreo::enable(&app, true)?;
         for p in deferred {
             assert!(send_on_air(&mut link, &app, &run, p).await?.is_none());
         }
         let action = timeout(Duration::from_secs(1), server.next())
             .await?
             .unwrap()?;
-        assert_eq!(serde_json::from_str::<Value>(action.to_text()?)?["type"], 9);
+        let action: Value = serde_json::from_str(action.to_text()?)?;
+        assert_eq!(action["type"], 9);
+        assert_eq!(action["payload"]["text_msg"]["content"], "manual");
+        assert_eq!(app.snapshot().metrics.actions_sent, 1);
         let audio = timeout(Duration::from_secs(1), server.next())
             .await?
             .unwrap()?;
         assert_eq!(audio.into_data().as_ref(), b"pcm");
+        let fresh = next_choreo(&run, &mut rx.wire).await?;
+        send_on_air(&mut link, &app, &run, fresh).await?;
+        assert_eq!(app.snapshot().metrics.actions_sent, 2);
+        worker.abort();
         service.abort();
         Ok(())
     }

@@ -187,7 +187,15 @@ fn web_assets() -> Router<App> {
             js(include_str!("../web/studio-dance.js")),
         )
         .route("/stage-song.js", js(include_str!("../web/stage-song.js")))
+        .route(
+            "/stage-captions.js",
+            js(include_str!("../web/stage-captions.js")),
+        )
         .route("/live-audio.js", js(include_str!("../web/live-audio.js")))
+        .route(
+            "/studio-captions.js",
+            js(include_str!("../web/studio-captions.js")),
+        )
         .route("/stage.js", js(include_str!("../web/stage.js")))
         .route("/stage-frame.js", js(include_str!("../web/stage-frame.js")))
         .route(

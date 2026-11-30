@@ -1,5 +1,38 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn dance_transitions_hide_captions_and_restore_only_an_unexpired_line() -> Result<()> {
+    let (_dir, app, clip) = studio();
+    let (_run, _rx) = live(&app);
+    lock(&app.conf).subtitles = true;
+    {
+        let mut v = lock(&app.view);
+        v.live_id = "session".into();
+        v.set_subtitle("Live line".into(), 2000);
+    }
+    let mut events = app.stage_tx.subscribe();
+    let mut caption = || {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .find(|e| e["event"] == "subtitle_state")
+            .unwrap()
+    };
+    let deadline = lock(&app.view).subtitle_until;
+    let first = start_clip(&app, clip).await;
+    assert_eq!(caption()["subtitle"], "");
+    finish(&app, first, "ended").await;
+    let current = caption();
+    assert_eq!(current["subtitle"], "Live line");
+    assert_eq!(current["subtitle_until"], deadline);
+    let second = start_clip(&app, clip).await;
+    assert_eq!(caption()["subtitle_until"], 0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    finish(&app, second, "ended").await;
+    let expired = caption();
+    assert_eq!(expired["subtitle"], "");
+    assert_eq!(expired["subtitle_until"], 0);
+    Ok(())
+}
+
 #[test]
 fn only_explicit_claims_of_the_observed_lease_can_acquire_a_stage() {
     let dir = tempfile::tempdir().unwrap();

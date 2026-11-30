@@ -1,3 +1,5 @@
+import { CaptionPreference } from "./studio-captions.js";
+
 const routes = new Map([
   ...["song_audio_mode", "song_sync_offset_ms", "song_volume", "bgm_volume", "bgm_duck_percent"]
     .map(key => [key, "/api/audio-live"]),
@@ -49,8 +51,7 @@ async function flushRoutes(edits, write, delay, unsaved, explicit) {
   return error;
 }
 
-// Both live endpoints and the settings form share the same ordering and GET overlays.
-export function liveAudioSaver({ write, syncForm, unsaved, delay = ms => new Promise(r => setTimeout(r, ms)) }) {
+function settingsQueue({ write, syncForm, unsaved, delay }) {
   const edits = { pending: {}, inFlight: {}, failed: new Map() }, latest = new Map();
   let tail = Promise.resolve(), timer, revision = 0;
   function serialize(fn) {
@@ -120,6 +121,43 @@ export function liveAudioSaver({ write, syncForm, unsaved, delay = ms => new Pro
           edits.inFlight = {};
         }
       });
+    },
+  };
+}
+
+export function liveAudioSaver(options) {
+  const delay = options.delay ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const errors = {};
+  const report = key => error => {
+    errors[key] = error;
+    options.unsaved(errors.captions || errors.audio || null);
+  };
+  const audio = settingsQueue({ ...options, delay, unsaved: report("audio") });
+  const captions = new CaptionPreference({ ...options, retryable, delay, unsaved: report("captions") });
+  return {
+    supports: key => key === "subtitles" || audio.supports(key),
+    hasPending: () => !!captions.edit || audio.hasPending(),
+    push({ subtitles, ...other }) {
+      if (typeof subtitles === "boolean") captions.push(subtitles);
+      if (Object.keys(other).length) audio.push(other);
+    },
+    async flush() {
+      const [captionError, audioError] = await Promise.all([captions.flush(true), audio.flush()]);
+      return captionError || audioError;
+    },
+    overlay() {
+      const captionOverlay = captions.overlay(), audioOverlay = audio.overlay();
+      return (values, revision) => ({ ...audioOverlay(), ...captionOverlay(values, revision) });
+    },
+    async saveSettings({ subtitles, ...other }, save) {
+      if (typeof subtitles === "boolean" && captions.edit?.value !== subtitles) captions.push(subtitles);
+      const liveOnly = !Object.keys(other).length;
+      const savingCaption = captions.flush(liveOnly);
+      const [error] = await Promise.all([savingCaption, audio.saveSettings(other, async patch => {
+        await savingCaption;
+        return save(patch);
+      })]);
+      if (liveOnly && error) throw error;
     },
   };
 }

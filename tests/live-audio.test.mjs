@@ -152,7 +152,7 @@ async function settingsPage(settings = { song_volume: 95, song_sync_offset_ms: 8
     addEventListener(name, fn) { this[name] = fn; }, reportValidity: () => true,
   });
   function node(id) {
-    if (!nodes.has(id)) nodes.set(id, field());
+    if (!nodes.has(id)) nodes.set(id, Object.assign(field(), { name: id }));
     return nodes.get(id);
   }
   const fields = new Map();
@@ -240,16 +240,17 @@ test("loadConfig overlays edits before filling the real form, even when an in-fl
   node("max_minutes").value = "71";
   await save();
   assert.deepEqual(writes, [{ bgm_volume: 16, song_sync_offset_ms: 1470, max_minutes: 71 }]);
+  for (const [key, value] of Object.entries(values)) assert.equal(api.settings()[key], value);
   assert.equal(node("notice").textContent, "设置已保存");
 });
 
-test("live rules sync in both views and an older window saves only its edited fields", async () => {
+test("captions and live rules sync in the same desk and an older window saves only its edited fields", async () => {
   const settings = { audience_mode: "review", auto_sing: true, auto_thank_gifts: true, auto_welcome: true,
-    welcome_joins: true, song_requests: false, max_minutes: 30 };
+    welcome_joins: true, song_requests: false, subtitles: false, max_minutes: 30 };
   const host = await settingsPage(settings), older = await settingsPage(settings);
   const routes = [];
   host.network.patch = (patch, path) => routes.push({ path, patch });
-  for (const key of ["auto_thank_gifts", "auto_sing", "song_requests", "auto_welcome", "welcome_joins"]) {
+  for (const key of ["subtitles", "auto_thank_gifts", "auto_sing", "song_requests", "auto_welcome", "welcome_joins"]) {
     const button = host.controls[key], on = !settings[key];
     button.onclick();
     assert.equal(host.node(key).checked, on);
@@ -264,7 +265,7 @@ test("live rules sync in both views and an older window saves only its edited fi
   assert.equal(mode.value, "read");
   await host.save();
   assert.deepEqual(host.writes, [], "live-only Save uses the routes available during a session");
-  assert.deepEqual(routes, [{ path: "/api/live-controls", patch: {
+  assert.deepEqual(routes, [{ path: "/api/live-controls", patch: { subtitles: true } }, { path: "/api/live-controls", patch: {
     auto_thank_gifts: false, auto_sing: false, song_requests: true, auto_welcome: false, welcome_joins: false, audience_mode: "read",
   } }]);
 
@@ -273,6 +274,7 @@ test("live rules sync in both views and an older window saves only its edited fi
   assert.deepEqual(older.writes, [{ max_minutes: 75 }]);
   assert.equal(older.node("liveAudienceMode").value, "read");
   assert.equal(older.controls.auto_thank_gifts["aria-pressed"], "false");
+  assert.equal(older.controls.subtitles["aria-pressed"], "true");
 });
 
 test("a stale settings tab omits an untouched transcript normalized by its textarea", async () => {

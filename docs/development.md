@@ -30,6 +30,12 @@ Vidu 确认结束会话后，`sessions.jsonl` 会记下首帧时间、已发的 
 | 话术、本机模型 | `prompts/defaults/` 保存中英文默认话术。`runtime/models/` 的脚本由 `src/services.rs` 嵌入并在模型启动时释放到数据目录。 |
 | 打包 | `scripts/build-macos.sh` 构建并签名 App，图标和 Info.plist 在 `packaging/`。 |
 
+## 跨窗口保存设置
+
+完整替换设置时，先读取 `GET /api/config`，在 `settings` 中修改目标字段，并把整个对象连同 `revision` 一起 `PUT /api/config`。收到 HTTP 409 后，重新读取设置，把本次编辑应用到最新快照再提交。只修改几个字段时可直接 `PATCH /api/config`。旧客户端直接提交无版本的 PUT 仍会执行显式替换。
+
+直播中修改字幕时，`POST /api/live-controls` 可同时提交 `subtitles`、最近一次读取的 `subtitle_revision` 和本次操作的 UUID `edit_id`。版本来自设置快照、状态轮询或字幕写入回执。同一次操作的网络重试沿用原版本和 UUID。409 响应带有当前字幕值和版本，控制台用它更新开关，操作员再次点击即可提交新的选择。服务重启后需重新读取版本。
+
 ## 提交前检查
 
 ```sh

@@ -17,6 +17,7 @@ import {
   notify,
   confirmAction,
   setupConfig,
+  readLiveControls,
   loadConfig,
   configuration,
   acceptDeskBoot,
@@ -201,6 +202,12 @@ function paint(v) {
   el("send").disabled = !live;
   for (const button of quickActions) button.disabled = !live;
   el("interrupt").disabled = !live;
+  el("resetPose").disabled = !live;
+  const choreo = el("toggleChoreo");
+  const configured = v.choreo_available ?? !!configuration?.settings.actions?.length;
+  choreo.disabled = !live || !configured;
+  choreo.title = configured ? "" : t("请先在设置中填写动作编排");
+  choreo.setAttribute("aria-pressed", String(live && !!v.choreo));
   for (const id of ["reference", "removeRef"]) el(id).disabled = !live;
   paintDance(v);
   el("toggleBgm").textContent = t(v.bgm_playing || v.current_bgm ? "暂停 BGM" : "开启 BGM");
@@ -242,8 +249,10 @@ async function tick(refresh = false) {
   const poll = statusRequest = new AbortController();
   const startedOn = deskBoot;
   try {
+    const syncLive = readLiveControls();
     const v = await api("/api/status", undefined, "GET", poll.signal);
     if (poll.signal.aborted || !acceptDeskBoot(startedOn, v.boot_id)) return;
+    syncLive(v.live_controls, v.subtitle_revision);
     paint(v);
     timer++;
     if (document.hidden) monitor.cancel();
@@ -405,6 +414,15 @@ enterClicks(el("line"), el("send"), true);
 action("interrupt", async () => {
   await api("/api/command", { kind: "interrupt" });
   await tick();
+});
+
+action("resetPose", async () => {
+  await api("/api/command", { kind: "reset" });
+  await tick(true);
+});
+action("toggleChoreo", async () => {
+  await api("/api/choreo", { on: !state.choreo });
+  await tick(true);
 });
 
 action("soundcheck", async () => {

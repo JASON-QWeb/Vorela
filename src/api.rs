@@ -142,6 +142,20 @@ async fn status(State(app): S) -> Json<Value> {
     if let Some(seconds) = view.metrics.billed_seconds.filter(|s| *s > (1 << 53) - 1) {
         v["metrics"]["billed_seconds_exact"] = json!(seconds.to_string());
     }
+    {
+        let cfg = lock(&app.conf);
+        v["live_controls"] = json!({
+            "audience_mode": cfg.audience_mode,
+            "auto_welcome": cfg.auto_welcome,
+            "welcome_joins": cfg.welcome_joins,
+            "auto_thank_gifts": cfg.auto_thank_gifts,
+            "auto_sing": cfg.auto_sing,
+            "song_requests": cfg.song_requests,
+            "subtitles": cfg.subtitles,
+        });
+        v["subtitle_revision"] = app.subtitle_revision();
+        v["choreo_available"] = (!cfg.actions.is_empty()).into();
+    }
     let s = lock(&app.screen);
     let (source, frame) = s.monitor(&view.live_id);
     v["boot_id"] = json!(app.boot_id);
@@ -157,33 +171,40 @@ async fn status(State(app): S) -> Json<Value> {
     Json(v)
 }
 async fn settings(State(app): S) -> Api<Json<Value>> {
-    let (cfg, keys, douyin_generation, youtube_generation) = {
+    let (saved, keys, douyin_generation, youtube_generation, subtitle_revision) = {
         let cfg = lock(&app.conf);
         let mut keys = serde_json::Map::new();
         let mut secrets = config::Keys::default();
         for n in config::KEY_NAMES {
             keys.insert(n.into(), json!(secrets.get(n)?.is_some()));
         }
+        // Keep the settings and their preconditions in the same snapshot.
+        let mut saved = json!(&*cfg);
+        saved["revision"] = app.settings_revision();
         let view = lock(&app.view);
         (
-            cfg.clone(),
+            saved,
             keys,
             view.douyin_generation,
             view.youtube_generation,
+            app.subtitle_revision(),
         )
     };
     Ok(Json(
-        json!({"settings":cfg,"boot_id":app.boot_id,"douyin_generation":douyin_generation,"youtube_generation":youtube_generation,"keys":keys,"avatar":app.dir.join("avatar.image").is_file(),
+        json!({"settings":saved,"boot_id":app.boot_id,"douyin_generation":douyin_generation,
+        "youtube_generation":youtube_generation,"subtitle_revision":subtitle_revision,
+        "keys":keys,"avatar":app.dir.join("avatar.image").is_file(),
         "ffmpeg":audio::ffmpeg().is_some(),"unconfirmed":app.dir.join("open-session.json").is_file(),"data_dir":app.dir}),
     ))
 }
-async fn update(State(app): S, Json(c): Json<Settings>) -> Api<Json<Value>> {
-    let _g = app.gate.lock().await;
-    save_settings(&app, &app.config(), c).await
-}
-
 // Both the replacement and the field patch hold app.gate through this commit.
-async fn save_settings(app: &App, previous: &Settings, c: Settings) -> Api<Json<Value>> {
+async fn save_settings(
+    app: &App,
+    previous: &Settings,
+    c: Settings,
+    subtitle_edit: bool,
+) -> Api<Json<Value>> {
+    use crate::media::{Media, Part};
     busy(app)?;
     c.validate()?;
     let lang_changed = previous.live_language != c.live_language;
@@ -195,9 +216,14 @@ async fn save_settings(app: &App, previous: &Settings, c: Settings) -> Api<Json<
     }
     config::write_json(&app.dir.join("settings.json"), &c)?;
     {
-        let mut media = crate::media::Media::lock(app);
-        app.set_config(c);
-        media.changed(&[crate::media::Part::Bgm]);
+        let mut media = Media::lock(app);
+        let subtitles_changed = previous.subtitles != c.subtitles;
+        app.commit_config(c, subtitle_edit.then(uuid::Uuid::new_v4));
+        media.changed(if subtitles_changed {
+            &[Part::Bgm, Part::Subtitle]
+        } else {
+            &[Part::Bgm]
+        });
     }
     Ok(ok())
 }
@@ -326,7 +352,10 @@ async fn command(State(app): S, Json(c): Json<Act>) -> Api<Json<Value>> {
             speech::interrupt(&app)?;
             app.event("播出", "操作员打断播出");
         }
-        "reset" => session::signal(&app, 15, json!({}))?,
+        "reset" => {
+            session::signal(&app, 15, json!({}))?;
+            app.event("动作", "请求姿态复位");
+        }
         "remove_reference" => {
             session::signal(&app, 11, json!({"prompt_operation":{"op_type":"remove"}}))?
         }
@@ -708,7 +737,12 @@ async fn stage_events(State(app): S) -> Response {
         (initial, rx, app),
         |(mut pending, mut rx, app)| async move {
             let chunk = loop {
-                if let Some(event) = pending.pop_front() {
+                if let Some(mut event) = pending.pop_front() {
+                    // A subscriber can pause between snapshot creation and sending this line.
+                    if event["event"] == "subtitle_state" {
+                        use crate::media::{Media, Part};
+                        event = Media::lock(&app).event(Part::Subtitle);
+                    }
                     break Bytes::from(format!("data: {event}\n\n"));
                 }
                 match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
@@ -741,6 +775,8 @@ struct Choreo {
     on: bool,
 }
 async fn choreo(State(app): S, Json(q): Json<Choreo>) -> Api<Json<Value>> {
+    // Acknowledge a toggle after any socket write already admitted has finished.
+    let _air = app.on_air.write().await;
     crate::choreo::enable(&app, q.on)?;
     Ok(ok())
 }

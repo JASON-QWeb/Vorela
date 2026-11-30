@@ -298,3 +298,78 @@ fn settlement_records_only_representable_cloud_values_and_keeps_real_zero() -> R
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn stopping_and_releasing_a_session_clear_its_captions() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = crate::state::Inner::new(dir.path().into())?;
+    let (run, _rx) = Run::new();
+    *lock(&app.run) = Some(run);
+    lock(&app.conf).subtitles = true;
+    app.phase("live", "");
+    {
+        let mut view = lock(&app.view);
+        view.live_id = "session".into();
+        view.set_subtitle("on air".into(), 10_000);
+    }
+    let mut events = app.stage_tx.subscribe();
+    stop(&app)?;
+    assert_eq!(events.try_recv()?["subtitle_until"], 0);
+    assert!(app.snapshot().subtitle.is_empty());
+    release_run(&app).await;
+    let last = std::iter::from_fn(|| events.try_recv().ok())
+        .last()
+        .unwrap();
+    assert_eq!(last["event"], "subtitle_state");
+    assert_eq!(last["subtitle"], "");
+    assert_eq!(lock(&app.view).subtitle_until, 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn room_health_survives_caption_expiry_and_the_session_limit_clears_the_next_line()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let cfg = Settings {
+        live_platform: "douyin".into(),
+        douyin_room: "123".into(),
+        max_minutes: 1,
+        subtitles: true,
+        ..app.config()
+    };
+    let room = "正在直播，弹幕已接入";
+    app.set_config(cfg.clone());
+    lock(&app.view).douyin = room.into();
+    let (run, _rx) = Run::new();
+    let clock = begin_run(&app, &run, &cfg, true)?;
+    app.phase("live", "");
+    {
+        let mut view = lock(&app.view);
+        view.live_id = "session".into();
+        view.set_subtitle("first line".into(), 2_000);
+    }
+    let caption = || Media::lock(&app).event(Part::Subtitle);
+    assert_eq!(caption()["subtitle_ttl_ms"], 2_000);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(caption()["subtitle"], "");
+    let live = app.snapshot();
+    assert_eq!(live.phase, "live");
+    assert_eq!(live.douyin, room);
+    assert!(live.collector_room_configured);
+    assert_eq!(live.remaining_ms, Some(58_000));
+
+    lock(&app.view).set_subtitle("second line".into(), 90_000);
+    let mut events = app.stage_tx.subscribe();
+    tokio::time::advance(Duration::from_secs(58)).await;
+    enforce_limit(app.clone(), run.clone(), clock).await;
+    assert!(run.stop.is_cancelled());
+    let clear = events.try_recv()?;
+    assert_eq!(clear["event"], "subtitle_state");
+    assert_eq!(clear["subtitle_ttl_ms"], 0);
+    let stopped = app.snapshot();
+    assert_eq!(stopped.phase, "stopping");
+    assert_eq!(stopped.douyin, room);
+    assert_eq!(stopped.douyin_generation, live.douyin_generation);
+    Ok(())
+}

@@ -12,6 +12,7 @@ pub enum Part {
     Bgm,
     Dance,
     Song,
+    Subtitle,
 }
 
 pub struct Media<'a> {
@@ -41,8 +42,9 @@ impl<'a> Media<'a> {
         event
     }
 
-    fn event(&self, part: Part) -> Value {
+    pub fn event(&self, part: Part) -> Value {
         let event = match part {
+            Part::Subtitle => output::with_subtitle(self.app, json!({"event":"subtitle_state"})),
             Part::Bgm => json!({"event":"bgm_state","bgm":output::bgm_snapshot(self.app)}),
             Part::Dance => {
                 json!({"event":"dance_state","dance":lock(&self.app.screen).dance.as_ref().map(|d| d.snapshot(tokio::time::Instant::now()))})
@@ -71,7 +73,7 @@ impl<'a> Media<'a> {
     }
 
     pub fn snapshot(&self) -> VecDeque<Value> {
-        [Part::Bgm, Part::Dance, Part::Song]
+        [Part::Bgm, Part::Dance, Part::Song, Part::Subtitle]
             .map(|part| self.event(part))
             .into()
     }

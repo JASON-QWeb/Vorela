@@ -281,7 +281,7 @@ async fn play(State(app): State<App>, Path(id): Path<Uuid>) -> Result<Json<Value
             gifts::settle(&app);
         }
     }
-    media.changed(&[Part::Dance, Part::Bgm]);
+    media.changed(&[Part::Dance, Part::Bgm, Part::Subtitle]);
     app.dance_changed.notify_waiters();
     Ok(Json(json!({"ok":true})))
 }
@@ -296,7 +296,7 @@ pub fn settle(app: &App, media: &mut Media<'_>, reason: Option<&str>) {
         return;
     }
     gifts::settle(app);
-    media.changed(&[Part::Dance, Part::Bgm]);
+    media.changed(&[Part::Dance, Part::Bgm, Part::Subtitle]);
     if let Some(reason) = reason {
         app.event("舞蹈视频", reason);
     }
@@ -387,7 +387,7 @@ fn update_playback(app: &App, id: Uuid, client: Option<&str>, state: &str) {
                 d.started = Some(config::now());
                 d.started_at = Some(Instant::now());
                 drop(s);
-                media.changed(&[Part::Dance, Part::Bgm]);
+                media.changed(&[Part::Dance, Part::Bgm, Part::Subtitle]);
                 return;
             }
             "ended" => None,
