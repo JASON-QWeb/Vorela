@@ -24,6 +24,23 @@ pub struct Report {
     #[serde(default)]
     pub bgm_status: Option<String>,
 }
+
+pub fn with_subtitle(app: &App, mut message: Value) -> Value {
+    let enabled = lock(&app.conf).subtitles;
+    let visible = enabled && !app.is_dancing();
+    let view = lock(&app.view);
+    let ttl = if visible && view.phase == "live" && !view.live_id.is_empty() {
+        view.subtitle_ttl_ms()
+    } else {
+        0
+    };
+    message["live_id"] = view.live_id.as_str().into();
+    message["subtitle"] = if ttl > 0 { view.subtitle.as_str() } else { "" }.into();
+    message["subtitle_until"] = if ttl > 0 { view.subtitle_until } else { 0 }.into();
+    message["subtitle_ttl_ms"] = ttl.into();
+    message
+}
+
 pub fn bgm_snapshot(app: &App) -> Value {
     let cfg = app.config();
     let items = crate::library::bgm_list(app).unwrap_or_default();
@@ -85,7 +102,7 @@ fn output_status(q: &Report) -> Result<&'static str> {
         _ => anyhow::bail!("输出端状态无效"),
     })
 }
-fn record_output(app: &App, q: Report, status: &str, time: u64) -> (String, String) {
+fn record_output(app: &App, q: Report, status: &str, time: u64) -> String {
     let mut v = lock(&app.view);
     let current = q.live_id.as_deref() == Some(v.live_id.as_str()) && !v.live_id.is_empty();
     v.output = status.into();
@@ -98,7 +115,7 @@ fn record_output(app: &App, q: Report, status: &str, time: u64) -> (String, Stri
         v.metrics.output_height = q.height;
         v.metrics.output_fps = q.fps.filter(|n| n.is_finite() && (0.0..=240.0).contains(n));
     }
-    (v.live_id.clone(), v.phase.clone())
+    v.phase.clone()
 }
 
 enum LeaseUpdate {
@@ -188,17 +205,18 @@ pub fn heartbeat(app: &App, q: Report) -> Result<Value> {
             s.dance.clone(),
         )
     };
-    let (live_id, phase) = record_output(app, q, status, time);
+    let phase = record_output(app, q, status, time);
     let bgm = bgm_snapshot(app);
-    Ok(media.stamped(json!({
-        "owner": !released, "claim_id":claim_id, "available":released,
-        "live_id": live_id,
-        "check": check,
-        "rtc": rtc,
-        "subtitle": "",
-        "phase": phase,
-        "song": song.map(|s| s.snapshot(instant)),
-        "dance": dance.map(|d| d.snapshot(instant)),
-        "bgm": bgm,
-    })))
+    Ok(media.stamped(with_subtitle(
+        app,
+        json!({
+            "owner": !released, "claim_id":claim_id, "available":released,
+            "check": check,
+            "rtc": rtc,
+            "phase": phase,
+            "song": song.map(|s| s.snapshot(instant)),
+            "dance": dance.map(|d| d.snapshot(instant)),
+            "bgm": bgm,
+        }),
+    )))
 }

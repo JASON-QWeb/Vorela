@@ -4,6 +4,7 @@ use anyhow::Result;
 
 const EMBEDDED: &[&str] = &[
     "/studio.js",
+    "/studio-controls.js",
     "/settings.js",
     "/i18n.js",
     "/i18n-en.json",
@@ -12,6 +13,7 @@ const EMBEDDED: &[&str] = &[
     "/stage-events.js",
     "/studio-dance.js",
     "/stage-song.js",
+    "/stage-captions.js",
     "/live-audio.js",
     "/stage.js",
     "/style.css",

@@ -87,15 +87,16 @@ pub fn reset_stream(app: &App, run: &Run, media: &mut Media<'_>) {
     }
     let was_singing = {
         let mut v = lock(&app.view);
-        v.subtitle.clear();
-        v.subtitle_until = 0;
+        v.set_subtitle(String::new(), 0);
         v.current_song.clear();
         v.metrics.interrupts += 1;
         std::mem::take(&mut v.singing)
     };
-    if was_singing {
-        media.changed(&[Part::Bgm]);
-    }
+    media.changed(if was_singing {
+        &[Part::Bgm, Part::Subtitle]
+    } else {
+        &[Part::Subtitle]
+    });
 }
 async fn send(run: &Run, epoch: u64, cmd: Command) -> Result<()> {
     ensure!(epoch == *run.epoch.borrow(), "播出内容已取消");

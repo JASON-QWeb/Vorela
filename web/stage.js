@@ -1,8 +1,9 @@
 import { t } from "./i18n.js";
 import { songPlayer } from "./stage-song.js";
-import { mediaClock, readStageEvents } from "./stage-events.js";
+import { dispatchSnapshot, mediaClock, readStageEvents } from "./stage-events.js";
 import { dancePlayer } from "./stage-dance.js";
 import { frameUploader } from "./stage-frame.js";
+import { stageCaptions } from "./stage-captions.js";
 sessionStorage.removeItem("vorela.admin");
 const supplied = location.hash.slice(1);
 if (supplied) {
@@ -35,6 +36,7 @@ let lastFrameAt = 0,
   stageOwner = false,
   pollPage = null;
 const resumes = new Map();
+const captions = stageCaptions(caption, id => stageOwner && rtc && !joining && desired === id && !dance.active());
 function updateResume() {
   resume.hidden = !resumes.size;
   if (!resumes.size && status === "audio_blocked") status = rtc ? "waiting" : "standby";
@@ -68,7 +70,7 @@ function loadSdk() {
   return sdkTask;
 }
 function clearScreen() {
-  caption.textContent = "";
+  captions.render();
   picture.replaceChildren();
   lastFrameAt = 0;
   lastFrames = 0;
@@ -167,7 +169,10 @@ async function join(id, cred) {
       retryAt = Date.now() + 5000;
     }
   } finally {
-    if (version === generation) joining = false;
+    if (version === generation) {
+      joining = false;
+      captions.render();
+    }
   }
 }
 resume.onclick = async () => {
@@ -604,6 +609,7 @@ function releaseOutput(revoke = false) {
   sseAbort?.abort();
   sseAbort = null;
   stageOwner = false;
+  captions.clear();
   bgmState = null;
   dance.sync(null);
   stopCheck();
@@ -632,10 +638,18 @@ function handleStageEvent(msg) {
   switch (msg.event) {
     case "dance_state":
       if (accept("dance", msg)) {
+        const duringDance = dance.active() || msg.dance;
         dance.sync(msg.dance ?? null);
+        if (duringDance) {
+          if (accept("subtitle", msg)) captions.clear();
+          else captions.render();
+        }
         if (msg.dance) stopCheck();
         applyBgmState();
       }
+      break;
+    case "subtitle_state":
+      if (accept("subtitle", msg)) captions.sync(msg);
       break;
     case "song_prepare":
     case "song_play":
@@ -648,11 +662,6 @@ function handleStageEvent(msg) {
       if (msg.bgm && accept("bgm", msg)) applyBgmState(msg.bgm);
       break;
   }
-}
-function syncMedia(v) {
-  handleStageEvent({ ...v, event: "dance_state" });
-  handleStageEvent({ ...v, ...v.song, event: v.song ? "song_" + v.song.state : "song_stop" });
-  handleStageEvent({ ...v, event: "bgm_state" });
 }
 function extendLease(claim, sentAt) {
   const deadline = Math.max(claim.deadline, sentAt + 10000);
@@ -721,7 +730,7 @@ async function poll() {
     if (!acceptHeartbeat(v, reqBody, sentAt)) return;
     if (occupiedNotice) occupiedNotice.hidden = true;
     document.title = t("Vorela · 舞台输出");
-    syncMedia(v);
+    dispatchSnapshot(v, handleStageEvent);
     if (!sseAbort) {
       // The opening snapshot covers media changes made while the claim was in flight.
       sseAbort = new AbortController();
@@ -734,14 +743,12 @@ async function poll() {
       if (rtc || desired) await leave();
       if (!currentPage() || !stageOwner) return;
       probeReceiver();
-      caption.textContent = "";
       audition(dance.active() ? "" : (v.check || ""));
       return;
     }
     if (checkId) stopCheck();
     if (desired && desired !== v.live_id) await leave();
     if (!currentPage() || !stageOwner) return;
-    caption.textContent = v.subtitle || "";
     if (!rtc && !joining) join(v.live_id, v.rtc);
   } catch {
     if (currentPage() && !stageOwner && stageClaim) releaseOutput(true);

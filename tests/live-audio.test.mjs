@@ -108,9 +108,9 @@ async function settingsPage() {
       if (url === "/api/audio-live") {
         result = await network.patch(body);
         Object.assign(settings, body);
-      } else if (url === "/api/config" && options.method === "PUT") {
+      } else if (url === "/api/config" && options.method === "PATCH") {
         writes.push(body);
-        settings = { ...body };
+        Object.assign(settings, body);
       } else if (url === "/api/config") {
         result = await network.get();
       }
@@ -159,6 +159,7 @@ test("loadConfig overlays edits before filling the real form, even when an in-fl
   network.get = get;
   node("max_minutes").value = "71";
   await save();
-  assert.deepEqual(writes, [{ ...values, max_minutes: 71 }]);
+  assert.deepEqual(writes, [{ bgm_volume: 16, song_sync_offset_ms: 1470, max_minutes: 71 }]);
+  for (const [key, value] of Object.entries(values)) assert.equal(api.settings()[key], value);
   assert.equal(node("notice").textContent, "设置已保存");
 });

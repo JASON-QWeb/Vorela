@@ -60,6 +60,8 @@ pub struct View {
     pub ended: u64,
     pub subtitle: String,
     pub subtitle_until: u64,
+    #[serde(skip)]
+    pub(crate) subtitle_deadline: Option<Instant>,
     pub metrics: Metrics,
     pub events: VecDeque<Event>,
     pub events_seq: u64,
@@ -77,6 +79,24 @@ pub struct View {
     pub choreo: bool,
 }
 impl View {
+    pub fn set_subtitle(&mut self, text: String, ms: u64) {
+        self.subtitle_until = if text.is_empty() { 0 } else { now() + ms };
+        self.subtitle_deadline =
+            (!text.is_empty()).then(|| Instant::now() + std::time::Duration::from_millis(ms));
+        self.subtitle = text;
+    }
+
+    pub fn subtitle_ttl_ms(&self) -> u64 {
+        // The wall-clock deadline travels with buffered Stage messages. The server's
+        // monotonic deadline also expires a line if the system clock moves backwards.
+        self.subtitle_deadline.map_or(0, |deadline| {
+            (deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64)
+                .min(self.subtitle_until.saturating_sub(now()))
+        })
+    }
+
     pub fn clear_events(&mut self) {
         self.events.clear();
         self.events_seq += 1;
@@ -322,6 +342,9 @@ impl Inner {
     }
     pub fn phase(&self, phase: &str, message: &str) {
         let mut v = lock(&self.view);
+        if phase != "live" {
+            v.set_subtitle(String::new(), 0);
+        }
         v.phase = phase.into();
         v.message = message.into();
     }
@@ -356,8 +379,8 @@ impl Inner {
         if let Some(run) = run {
             v.pending = v.pending.saturating_add(lock(&run.dance_gifts).pending());
         }
-        if v.subtitle_until < now() {
-            v.subtitle.clear();
+        if v.subtitle_ttl_ms() == 0 {
+            v.set_subtitle(String::new(), 0);
         }
         v
     }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { songPlayer } from "../web/stage-song.js";
-import { mediaClock } from "../web/stage-events.js";
+import { dispatchSnapshot, mediaClock } from "../web/stage-events.js";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const error = name => Object.assign(new Error(name), { name });
@@ -97,6 +97,7 @@ test("volume saved during prepare survives loading and playing the same song onl
 });
 
 const source = await readFile(new URL("../web/stage.js", import.meta.url), "utf8");
+const captionsSource = await readFile(new URL("../web/stage-captions.js", import.meta.url), "utf8");
 const danceSource = await readFile(new URL("../web/stage-dance.js", import.meta.url), "utf8");
 const frameSource = await readFile(new URL("../web/stage-frame.js", import.meta.url), "utf8");
 function grant(opts, epoch, snapshot = {}) {
@@ -106,6 +107,7 @@ function grant(opts, epoch, snapshot = {}) {
 async function stage(firstHeartbeat, createElement = element) {
   const elements = new Map(), requests = [], timers = [], timeouts = [], listeners = {};
   let now = 0;
+  const start = Date.now(), wallTime = () => start + now;
   function advanceTo(time) {
     assert.ok(time >= now);
     now = time;
@@ -121,12 +123,12 @@ async function stage(firstHeartbeat, createElement = element) {
   const streams = [], check = element();
   const network = { audio: () => response({}), heartbeat: firstHeartbeat ?? (opts => response(grant(opts, 1))), receipt: () => response({}), advance: () => response({}) };
   const context = vm.createContext({
-    Audio: class { constructor() { return check; } }, songPlayer, mediaClock, readStageEvents(token, signal, event) { streams.push({ signal, event }); }, crypto, URL, AbortController, t: s => s,
+    Audio: class { constructor() { return check; } }, songPlayer, dispatchSnapshot, mediaClock, readStageEvents(token, signal, event) { streams.push({ signal, event }); }, crypto, URL, AbortController, t: s => s,
     AbortSignal: { timeout(ms) { const c = new AbortController(); timeouts.push({ ms, c }); return c.signal; } },
     location: { hash: "", pathname: "/stage", reload() {} }, sessionStorage: { getItem: () => "token", removeItem() {} },
     document: { getElementById: node, createElement, body: element() },
     window: { addEventListener: (name, fn) => { listeners[name] = fn; }, TRTC: { isSupported: async () => ({ detail: {} }) } },
-    performance: { now: () => now },
+    Date: class extends Date { static now() { return wallTime(); } }, performance: { now: () => now },
     setTimeout(fn, ms) { timers.push({ fn, ms, due: now + ms, active: true }); return timers.length; },
     clearTimeout(id) { if (timers[id - 1]) timers[id - 1].active = false; },
     setInterval() { return 1; }, clearInterval() {},
@@ -140,14 +142,106 @@ async function stage(firstHeartbeat, createElement = element) {
   });
   // Run the production entry point against deterministic DOM, HTTP and timer boundaries.
   const app = vm.runInContext(frameSource.replace("export function", "function") + "\n" +
+    captionsSource.replace("export function", "function") + "\n" +
     danceSource.replace("export function", "function") + "\n" +
     source.replace(/^import .*;$/gm, "") + "\n;({ poll, client, handleStageEvent, acceptHeartbeat, leave, join, frame })", context);
   await turn();
   const boot = grant(requests[0].opts, 1);
   const send = (version, event, fields = {}) => app.handleStageEvent({ boot_id: boot.boot_id, lease_epoch: boot.lease_epoch, media_version: version, event, ...fields });
-  return { app, send, node, requests, network, advanceTo, timers, timeouts, listeners, response, boot, streams, check, rtcSdk: context.window.TRTC };
+  return { app, send, node, requests, network, advanceTo, timers, timeouts, listeners, response, boot, streams, check, wallTime, rtcSdk: context.window.TRTC };
 }
 const bgm = (id, revision, paused = false) => ({ enabled: true, track_id: id, revision, online: true, paused_for_dance: paused });
+
+function connectableRtc(sdk) {
+  Object.assign(sdk, { EVENT: {}, TYPE: {}, create: () => ({
+    on() {}, async enterRoom() {}, async exitRoom() {}, muteRemoteAudio() {}, destroy() {},
+  }) });
+}
+
+test("a delayed heartbeat or resubscribed event at a newer BGM version cannot renew a caption", async () => {
+  const { app, send, node, rtcSdk, network, boot, response, advanceTo, wallTime } = await stage();
+  const rtc = { channel_id: "42" }, sub = node("sub");
+  const line = { live_id: "room", subtitle: "on air", subtitle_until: wallTime() + 300, subtitle_ttl_ms: 300 };
+  connectableRtc(rtcSdk);
+  send(2, "subtitle_state", line);
+  assert.equal(sub.textContent, "");
+  await app.join("room", rtc);
+  assert.equal(sub.textContent, line.subtitle);
+  advanceTo(100);
+  const slow = Promise.withResolvers();
+  network.heartbeat = () => slow.promise;
+  const poll = app.poll();
+  send(3, "bgm_state", { bgm: { enabled: false } });
+  advanceTo(299);
+  assert.equal(sub.textContent, line.subtitle);
+  advanceTo(300);
+  assert.equal(sub.textContent, "");
+  slow.resolve(response({ ...boot, rtc, media_version: 3, ...line, subtitle_ttl_ms: 200 }));
+  await poll;
+  assert.equal(sub.textContent, "");
+  send(4, "subtitle_state", line);
+  assert.equal(sub.textContent, "");
+
+  const fresh = { ...line, subtitle_until: wallTime() + 500, subtitle_ttl_ms: 500 };
+  send(6, "subtitle_state", fresh);
+  network.heartbeat = () => response({ ...boot, rtc, media_version: 5, ...line });
+  await app.poll();
+  assert.equal(sub.textContent, fresh.subtitle, "a new utterance can repeat the same words");
+  send(7, "subtitle_state", { live_id: "room", subtitle: "", subtitle_until: 0, subtitle_ttl_ms: 0 });
+  assert.equal(sub.textContent, "", "turning off captions clears immediately");
+  send(6, "subtitle_state", fresh);
+  assert.equal(sub.textContent, "");
+});
+
+test("the first heartbeat and stream snapshot after reconnect honor the original server expiry", async () => {
+  const slow = Promise.withResolvers();
+  const { boot, node, response, advanceTo, wallTime, rtcSdk, streams } = await stage(() => slow.promise);
+  connectableRtc(rtcSdk);
+  const line = { live_id: "room", subtitle: "expired in transit", subtitle_until: wallTime() + 120, subtitle_ttl_ms: 120 };
+  advanceTo(400);
+  slow.resolve(response({ ...boot, ...line, media_version: 8, rtc: { channel_id: "42" } }));
+  await turn();
+  assert.equal(node("sub").textContent, "");
+  streams[0].event({ ...boot, ...line, event: "subtitle_state", media_version: 9 });
+  assert.equal(node("sub").textContent, "");
+  streams[0].event({ ...boot, ...line, event: "subtitle_state", media_version: 10,
+    subtitle: "still current", subtitle_until: wallTime() + 160, subtitle_ttl_ms: 160 });
+  assert.equal(node("sub").textContent, "still current");
+  advanceTo(560);
+  assert.equal(node("sub").textContent, "");
+});
+
+test("captions follow the RTC room and clear on dance preparation, session changes and lease release", async () => {
+  const { app, send, node, rtcSdk, timers, listeners, wallTime } = await stage();
+  const sub = node("sub"), rtc = { channel_id: "42" };
+  const line = { live_id: "room", subtitle: "speaking", subtitle_until: wallTime() + 1000, subtitle_ttl_ms: 1000 };
+  connectableRtc(rtcSdk);
+  await app.join("room", rtc);
+  send(2, "subtitle_state", line);
+  const timer = timers.at(-1);
+  assert.equal(sub.textContent, line.subtitle);
+  send(4, "dance_state", { dance: { id: "dance" } });
+  assert.equal(sub.textContent, "");
+  assert.equal(timer.active, false);
+  send(5, "subtitle_state", line);
+  assert.equal(sub.textContent, "");
+  send(7, "dance_state", { dance: null });
+  send(6, "subtitle_state", line);
+  assert.equal(sub.textContent, "");
+  send(7, "subtitle_state", line);
+  assert.equal(sub.textContent, line.subtitle);
+  await app.leave();
+  await app.join("another room", rtc);
+  assert.equal(sub.textContent, "");
+  send(8, "subtitle_state", { ...line, live_id: "another room" });
+  assert.equal(sub.textContent, line.subtitle);
+  const active = timers.at(-1);
+  listeners.pagehide();
+  assert.equal(active.active, false);
+  assert.equal(sub.textContent, "");
+  send(9, "subtitle_state", line);
+  assert.equal(sub.textContent, "");
+});
 
 test("Stage reuses one canvas and keeps one encoder or upload per page epoch", async () => {
   const sizes = [], encoders = [], uploads = [];

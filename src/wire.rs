@@ -195,9 +195,12 @@ async fn packet(l: &mut Link, app: &App, run: &Run, p: Packet) -> Result<()> {
             if !s.is_empty() {
                 l.signal(10, text_msg(&s)).await?;
             }
-            let mut v = lock(&app.view);
-            v.subtitle = s;
-            v.subtitle_until = now() + ms + 300;
+            let mut media = crate::media::Media::lock(app);
+            if *run.epoch.borrow() != p.epoch || run.stop.is_cancelled() || app.is_dancing() {
+                return Ok(());
+            }
+            lock(&app.view).set_subtitle(s, ms + 300);
+            media.changed(&[crate::media::Part::Subtitle]);
         }
     }
     Ok(())
@@ -323,6 +326,47 @@ mod tests {
             seq: 0,
         };
         Ok((link, server))
+    }
+
+    #[tokio::test]
+    async fn only_current_opted_in_wire_lines_are_published_to_stage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = crate::state::Inner::new(dir.path().into())?;
+        let (run, _rx) = Run::new();
+        *lock(&app.run) = Some(run.clone());
+        app.phase("live", "");
+        lock(&app.view).live_id = "session".into();
+        let (mut link, _peer) = local_socket().await?;
+        let mut events = app.stage_tx.subscribe();
+        let line = |text: &str, epoch| Packet {
+            epoch,
+            cmd: Command::Line(text.into(), 4000),
+        };
+        send_on_air(&mut link, &app, &run, line("private", 0)).await?;
+        let off = events.try_recv()?;
+        assert_eq!(off["event"], "subtitle_state");
+        assert_eq!(off["subtitle"], "");
+        assert_eq!(off["subtitle_until"], 0);
+
+        lock(&app.conf).subtitles = true;
+        send_on_air(&mut link, &app, &run, line("on air", 0)).await?;
+        let on = events.try_recv()?;
+        assert_eq!(on["live_id"], "session");
+        assert_eq!(on["subtitle"], "on air");
+        assert_eq!(on["subtitle_until"], lock(&app.view).subtitle_until);
+        assert!((1..=4300).contains(&on["subtitle_ttl_ms"].as_u64().unwrap()));
+        crate::speech::interrupt(&app)?;
+        let clear = events.try_recv()?;
+        assert_eq!(clear["subtitle"], "");
+        assert_eq!(clear["subtitle_until"], 0);
+        assert!(clear["media_version"].as_u64() > on["media_version"].as_u64());
+        // An in-flight signal may finish its socket write after the interrupt.
+        packet(&mut link, &app, &run, line("stale", 0)).await?;
+        assert!(events.try_recv().is_err());
+        assert!(lock(&app.view).subtitle.is_empty());
+        send_on_air(&mut link, &app, &run, line("", 1)).await?;
+        assert_eq!(events.try_recv()?["subtitle_ttl_ms"], 0);
+        Ok(())
     }
 
     #[tokio::test]

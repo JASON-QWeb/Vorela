@@ -1,3 +1,4 @@
+import { setupDeskControls } from "./studio-controls.js";
 import { loadDances, paintDance } from "./studio-dance.js";
 import { monitorFrames } from "./studio-monitor.js";
 import { setupOnlineBgm, paintOnlineBgm, loadBgm as loadBgmList } from "./online-bgm.js";
@@ -12,7 +13,7 @@ import {
   notify,
   confirmAction,
   setupConfig,
-  pushLiveAudio,
+  readLiveControls,
   loadConfig,
   configuration,
   voiceStatus,
@@ -234,6 +235,12 @@ function paint(v) {
   el("send").disabled = !live;
   for (const button of quickActions) button.disabled = !live;
   el("interrupt").disabled = !live;
+  el("resetPose").disabled = !live;
+  const choreo = el("toggleChoreo");
+  const configured = v.choreo_available ?? !!configuration?.settings.actions?.length;
+  choreo.disabled = !live || !configured;
+  choreo.title = configured ? "" : t("请先在设置中填写动作编排");
+  choreo.setAttribute("aria-pressed", String(live && !!v.choreo));
   for (const id of ["reference", "removeRef"]) el(id).disabled = !live;
   paintDance(v);
   el("playTrack").disabled = !live || !el("tracks").value;
@@ -274,8 +281,10 @@ async function tick(refresh = false) {
   statusRequest?.abort();
   const poll = statusRequest = new AbortController();
   try {
+    const syncLive = readLiveControls();
     const v = await api("/api/status", undefined, "GET", poll.signal);
     if (poll.signal.aborted) return;
+    syncLive(v.live_controls);
     paint(v);
     timer++;
     if (document.hidden) monitor.cancel();
@@ -295,27 +304,12 @@ async function tick(refresh = false) {
   }
 }
 
-function syncLiveAudioControls() {
-  const s = configuration?.settings;
-  if (!s) return;
-  if (el("liveSongVol")) {
-    el("liveSongVol").value = s.song_volume ?? 95;
-    el("liveSongVolVal").textContent = (s.song_volume ?? 95) + "%";
-  }
-  if (el("liveSyncOffset")) {
-    el("liveSyncOffset").value = s.song_sync_offset_ms ?? 800;
-  }
-  if (el("liveBgmVol")) {
-    el("liveBgmVol").value = s.bgm_volume ?? 25;
-    el("liveBgmVolVal").textContent = (s.bgm_volume ?? 25) + "%";
-  }
-}
-
+const syncDeskControls = setupDeskControls();
 setupConfig(() => {
   refreshAvatar();
-  syncLiveAudioControls();
+  syncDeskControls();
   if (state) paint(state);
-});
+}, syncDeskControls);
 
 action("chooseRole", () => tab("config"));
 
@@ -431,6 +425,15 @@ el("line").onkeydown = (e) => {
 action("interrupt", async () => {
   await api("/api/command", { kind: "interrupt" });
   await tick();
+});
+
+action("resetPose", async () => {
+  await api("/api/command", { kind: "reset" });
+  await tick(true);
+});
+action("toggleChoreo", async () => {
+  await api("/api/choreo", { on: !state.choreo });
+  await tick(true);
 });
 
 action("soundcheck", async () => {
@@ -690,22 +693,6 @@ el("bgmTracks").onchange = async () => {
       notify(e.message);
     }
   }
-};
-
-function bindVolume(id, field) {
-  el(id).oninput = (e) => {
-    const value = Number(e.target.value);
-    el(id + "Val").textContent = value + "%";
-    pushLiveAudio({ [field]: value });
-  };
-}
-bindVolume("liveSongVol", "song_volume");
-bindVolume("liveBgmVol", "bgm_volume");
-
-el("liveSyncOffset").onchange = (e) => {
-  const v = Math.max(0, Math.min(4000, Math.round(Number(e.target.value) || 0)));
-  e.target.value = v;
-  pushLiveAudio({ song_sync_offset_ms: v });
 };
 
 action("removeRef", () => api("/api/command", { kind: "remove_reference" }));

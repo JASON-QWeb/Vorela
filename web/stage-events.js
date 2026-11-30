@@ -34,7 +34,14 @@ export async function readStageEvents(token, signal, onEvent) {
   }
 }
 
-// A full snapshot covers all three players. A delta covers only its own player.
+export function dispatchSnapshot(v, handle) {
+  handle({ ...v, event: "dance_state" });
+  handle({ ...v, ...v.song, event: v.song ? "song_" + v.song.state : "song_stop" });
+  handle({ ...v, event: "bgm_state" });
+  handle({ ...v, event: "subtitle_state" });
+}
+
+// A delta advances its own part independently of other Stage media.
 export function mediaClock() {
   const versions = new Map();
   return (part, msg) => {

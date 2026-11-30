@@ -769,3 +769,10 @@ audio {
   cursor: pointer;
   padding-top: 2px;
 }
+
+.desk-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.live-controls .btn-chip[aria-pressed="true"] {
+  color: var(--live-ink);
+  background: var(--live-bg);
+  border-color: var(--live);
+}

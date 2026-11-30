@@ -89,26 +89,40 @@ export function confirmAction(title, desc, verb) {
   });
 }
 export let configuration;
+function syncLiveForm(patch) {
+  if (configuration) Object.assign(configuration.settings, patch);
+  for (const [key, value] of Object.entries(patch)) {
+    const field = el("settings").elements.namedItem(key);
+    if (!field) continue;
+    if (field.type === "checkbox") field.checked = value;
+    else field.value = value;
+  }
+  onLiveUpdate();
+}
 const liveAudio = liveAudioSaver({
-  write: patch => api("/api/audio-live", patch, "POST", AbortSignal.timeout(8000)),
-  syncForm(patch) {
-    if (configuration) Object.assign(configuration.settings, patch);
-    for (const [key, value] of Object.entries(patch)) {
-      const field = el("settings").elements.namedItem(key);
-      if (field) field.value = value;
-    }
-  },
+  write: (patch, path) => api(path, patch, "POST", AbortSignal.timeout(8000)),
+  syncForm: syncLiveForm,
   unsaved(error) {
     const node = el("liveAudioStatus");
     node.hidden = !error;
-    node.textContent = error ? t("实时音频设置尚未保存 · {0}", error.message) : "";
+    node.textContent = error ? t("直播调控或音频设置尚未保存 · {0}", error.message) : "";
   },
 });
 export const pushLiveAudio = patch => liveAudio.push(patch);
+export function readLiveControls() {
+  const overlay = liveAudio.overlay();
+  return values => {
+    if (!configuration || !values) return;
+    const local = overlay();
+    const changes = Object.entries(values).filter(([key, value]) =>
+      !(key in local) && value !== configuration.settings[key]);
+    if (changes.length) syncLiveForm(Object.fromEntries(changes));
+  };
+}
 let dirty = false;
 /** The settings form has edits that were not saved. */
-export const settingsDirty = () => dirty;
-let onUpdate = () => {};
+export const settingsDirty = () => dirty || liveAudio.hasPending();
+let onUpdate = () => {}, onLiveUpdate = () => {};
 const promptDocs = new Map();
 const promptErrors = new Map();
 
@@ -426,10 +440,36 @@ export async function obsApp() {
   }
 }
 
-export function setupConfig(updated) {
+function editedSettings(form, settings) {
+  const changes = {};
+  for (const [key, original] of Object.entries(settings)) {
+    const field = form.elements.namedItem(key);
+    if (!field) continue;
+    if (field.type === "checkbox") {
+      if (field.checked !== original) changes[key] = field.checked;
+      continue;
+    }
+    const value = String(field.value);
+    const displayed = Array.isArray(original) ? original.join("\n") : String(original);
+    if (value === displayed) continue;
+    if (Array.isArray(original)) changes[key] = value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    else changes[key] = field.type === "number" ? Number(value) : value.trim();
+  }
+  return changes;
+}
+
+export function setupConfig(updated, liveUpdated = () => {}) {
   onUpdate = updated;
+  onLiveUpdate = liveUpdated;
   el("settings").addEventListener("submit", (e) => e.preventDefault());
-  el("settings").addEventListener("input", () => (dirty = true));
+  el("settings").addEventListener("input", ({ target }) => {
+    if (!liveAudio.supports(target.name) || !target.validity.valid) dirty = true;
+  });
+  el("settings").addEventListener("change", ({ target }) => {
+    if (!configuration || !liveAudio.supports(target.name) || !target.validity.valid) return;
+    const value = target.type === "checkbox" ? target.checked : target.type === "number" ? Number(target.value) : target.value;
+    pushLiveAudio({ [target.name]: value });
+  });
   el("liveLanguage")?.addEventListener("change", (e) => syncLanguageUI(e.target.value));
   el("livePlatform").addEventListener("change", (e) => syncPlatformUI(e.target.value));
   action("reloadPrompt", () => loadPrompt(el("liveLanguage").value));
@@ -452,24 +492,12 @@ export function setupConfig(updated) {
     const form = el("settings");
     if (!form.reportValidity()) return;
     const prevLang = configuration.settings.live_language;
-    const c = { ...configuration.settings };
-    for (const k of Object.keys(c)) {
-      const field = form.elements.namedItem(k);
-      if (!field) continue;
-      if (Array.isArray(c[k]))
-        c[k] = field.value
-          .split(/\r?\n/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-      else if (field.type === "checkbox") c[k] = field.checked;
-      else if (field.type === "number") c[k] = Number(field.value);
-      else c[k] = field.value.trim();
-    }
-    await liveAudio.saveSettings(c, settings => api("/api/config", settings, "PUT"));
+    const changes = editedSettings(form, configuration.settings);
+    await liveAudio.saveSettings(changes, patch => api("/api/config", patch, "PATCH"));
     await loadConfig();
     await voiceStatus();
     notify(
-      prevLang !== c.live_language
+      changes.live_language && prevLang !== changes.live_language
         ? t("已切换直播语言环境，旧语言语音服务已停止，请点击「启动本机 MLX」加载新语言")
         : t("设置已保存"),
     );

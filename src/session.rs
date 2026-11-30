@@ -2,6 +2,7 @@ use crate::{
     audience,
     audio::checked,
     config::{self, key, now},
+    media::{Media, Part},
     speech,
     state::{App, View, lock},
     vidu,
@@ -113,7 +114,7 @@ fn reset_view(app: &App, keep_events: bool) {
         ..View::default()
     };
     drop(view);
-    media.changed(&[crate::media::Part::Bgm]);
+    media.changed(&[Part::Bgm, Part::Subtitle]);
 }
 
 async fn release_run(core: &App) {
@@ -127,7 +128,7 @@ async fn release_run(core: &App) {
     }
     {
         let mut v = lock(&core.view);
-        v.subtitle.clear();
+        v.set_subtitle(String::new(), 0);
         v.ended = now();
         v.pending = 0;
         v.choreo = false;
@@ -135,7 +136,7 @@ async fn release_run(core: &App) {
         v.singing = false;
         v.current_song.clear();
     }
-    media.changed(&[crate::media::Part::Song, crate::media::Part::Bgm]);
+    media.changed(&[Part::Song, Part::Bgm, Part::Subtitle]);
     if let Some(run) = lock(&core.run).take() {
         crate::dance::gifts::discard(core, &run, false);
     }
@@ -246,8 +247,12 @@ async fn lifecycle(
         cause = "未收到有效的腾讯 RTC 观看凭证".into();
     }
     r.stop.cancel();
-    lock(&app.screen).rtc = None;
-    app.phase("stopping", "正在核对云端结束状态");
+    {
+        let mut media = Media::lock(app);
+        lock(&app.screen).rtc = None;
+        app.phase("stopping", "正在核对云端结束状态");
+        media.changed(&[Part::Subtitle]);
+    }
     if !cause.is_empty() {
         app.event("连线", cause);
     }
@@ -364,16 +369,45 @@ pub async fn recover(app: &App, manual: bool) -> Result<()> {
     finish(app, &k, id).await
 }
 pub fn stop(app: &App) -> Result<()> {
-    let _media = crate::media::Media::lock(app);
+    let mut media = Media::lock(app);
     let r = lock(&app.run).clone().context("当前没有云端会话")?;
     app.phase("stopping", "正在结束云端会话");
     r.stop.cancel();
+    media.changed(&[Part::Subtitle]);
     crate::dance::gifts::discard(app, &r, false);
     Ok(())
 }
 
 #[cfg(test)]
 mod view_tests {
+    #[tokio::test]
+    async fn stopping_and_releasing_a_session_clear_its_captions() -> anyhow::Result<()> {
+        use super::*;
+        let dir = tempfile::tempdir()?;
+        let app = crate::state::Inner::new(dir.path().into())?;
+        let (run, _rx) = Run::new();
+        *lock(&app.run) = Some(run);
+        lock(&app.conf).subtitles = true;
+        app.phase("live", "");
+        {
+            let mut view = lock(&app.view);
+            view.live_id = "session".into();
+            view.set_subtitle("on air".into(), 10_000);
+        }
+        let mut events = app.stage_tx.subscribe();
+        stop(&app)?;
+        assert_eq!(events.try_recv()?["subtitle_until"], 0);
+        assert!(app.snapshot().subtitle.is_empty());
+        release_run(&app).await;
+        let last = std::iter::from_fn(|| events.try_recv().ok())
+            .last()
+            .unwrap();
+        assert_eq!(last["event"], "subtitle_state");
+        assert_eq!(last["subtitle"], "");
+        assert_eq!(lock(&app.view).subtitle_until, 0);
+        Ok(())
+    }
+
     #[test]
     fn session_start_preserves_or_advances_the_event_sequence() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

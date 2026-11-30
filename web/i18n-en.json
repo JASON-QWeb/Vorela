@@ -859,5 +859,13 @@
   "另一版本的 Vorela 正在运行。请在方便结束当前任务时，在原控制台的「设置」点「退出 Vorela」，然后重新打开此应用。": "Another version of Vorela is running. When you're ready to end that session, choose Quit Vorela in its settings, then reopen this app.",
   "该端口上的 Vorela 使用其他数据目录": "The Vorela instance on this port is using a different data folder",
   "控制台服务意外终止": "The studio service stopped unexpectedly",
-  "同一数据目录已有 Vorela 在运行": "Another Vorela instance is already using this data folder"
+  "同一数据目录已有 Vorela 在运行": "Another Vorela instance is already using this data folder",
+  "直播调控": "Live controls",
+  "舞台字幕": "Stage captions",
+  "自动编排": "Choreography",
+  "舞台显示实时字幕": "Show live captions on Stage",
+  "自动动作编排": "Automatic choreography",
+  "直播调控或音频设置尚未保存 · {0}": "Live control or audio changes are unsaved · {0}",
+  "请求姿态复位": "Pose reset requested",
+  "设置字段无效": "Invalid settings fields"
 }

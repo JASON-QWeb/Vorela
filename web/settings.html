@@ -62,7 +62,24 @@
                     <input name="recording" type="checkbox" />
                     <span>请求云端录播</span>
                   </label>
+                  <label class="check">
+                    <input type="checkbox" name="subtitles" />
+                    <span>舞台显示实时字幕</span>
+                  </label>
                 </div>
+                <details class="sub-disclosure">
+                  <summary>自动动作编排</summary>
+                  <div class="sub-fields">
+                    <label>
+                      <span>动作顺序（每行一条）</span>
+                      <textarea name="actions" rows="4"></textarea>
+                    </label>
+                    <label>
+                      <span>动作间隔（秒）</span>
+                      <input type="number" name="action_gap" min="2" max="300" required />
+                    </label>
+                  </div>
+                </details>
 
                 <div id="viduKey"></div>
                 <div class="row wrap-row">
