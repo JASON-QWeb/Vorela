@@ -16,6 +16,8 @@ import {
   pushLiveAudio,
   loadConfig,
   configuration,
+  acceptDeskBoot,
+  deskBoot,
   voiceStatus,
   servicesStarting,
   obsApp,
@@ -206,7 +208,7 @@ function bgmLabel(v) {
   return t(v.bgm_status === "playing" ? "舞台出声中 · {0}" : "等待舞台播放 · {0}", v.current_bgm);
 }
 
-function paint(v, settingsRefreshed = false) {
+function paint(v) {
   if (state && state.boot_id !== v.boot_id) {
     eventsStamp = undefined;
     audienceRows = undefined;
@@ -254,7 +256,7 @@ function paint(v, settingsRefreshed = false) {
     }
   }
   paintMetrics(v);
-  paintSession(v, configuration, busy(), settingsRefreshed);
+  paintSession(v, configuration, busy());
   el("recovery").hidden = v.phase !== "unconfirmed";
   el("recordRow").hidden = !(v.phase === "ended" && configuration?.settings.recording);
   paintEvents(v);
@@ -264,9 +266,10 @@ async function tick(refresh = false) {
   if (statusRequest && !refresh) return;
   statusRequest?.abort();
   const poll = statusRequest = new AbortController();
+  const startedOn = deskBoot;
   try {
     const v = await api("/api/status", undefined, "GET", poll.signal);
-    if (poll.signal.aborted) return;
+    if (poll.signal.aborted || !acceptDeskBoot(startedOn, v.boot_id)) return;
     paint(v);
     timer++;
     if (document.hidden) monitor.cancel();
@@ -305,7 +308,7 @@ function syncLiveAudioControls() {
 setupConfig(() => {
   refreshAvatar();
   syncLiveAudioControls();
-  if (state) paint(state, true);
+  if (state) paint(state);
 });
 
 action("chooseRole", () => tab("config"));

@@ -1,5 +1,5 @@
 import { lang, t, tr } from "./i18n.js";
-import { el } from "./settings.js";
+import { deskBoot, el } from "./settings.js";
 
 const timeOfDay = new Intl.DateTimeFormat(lang === "en" ? "en-GB" : "zh-CN", {
   hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
@@ -24,12 +24,12 @@ function paintDeadline(remaining, limitAt) {
   clock.textContent = seconds ? t("剩余 {0}", mmss) : "";
 }
 
-function paintCollector(v, configuration, settingsRefreshed) {
+function paintCollector(v, configuration) {
   const chip = el("deskAudienceState"), cfg = configuration?.settings;
   // A save can repaint an older poll. Another desk can also have newer settings than this form.
   const generation = cfg?.live_platform === "youtube" ? "youtube_generation" : "douyin_generation";
-  const settingsNewer = configuration?.boot_id === v.boot_id
-    ? configuration?.[generation] > v[generation] : settingsRefreshed;
+  const configCurrent = configuration?.boot_id === deskBoot;
+  const settingsNewer = v.boot_id !== deskBoot || (configCurrent && configuration?.[generation] > v[generation]);
   const usePoll = v.collector_platform != null && !settingsNewer;
   const platform = usePoll ? v.collector_platform : cfg?.live_platform;
   const savedRoom = platform === "douyin" ? cfg?.douyin_room : cfg?.youtube_video;
@@ -48,9 +48,11 @@ function paintCollector(v, configuration, settingsRefreshed) {
       chip.textContent = t("抖音弹幕 · {0}", tr(observed || (room ? "等待接入" : "未设直播间")));
       break;
     case "youtube": {
-      const input = room && !settingsNewer ? v.input : "";
+      const savedKey = configCurrent ? configuration.keys?.youtube : undefined;
+      const key = usePoll ? v.youtube_key_configured ?? savedKey : savedKey;
+      const input = room && key !== false && !settingsNewer ? v.input : "";
       ready = input === "YouTube 已连接";
-      const fallback = !room ? "未设视频" : !configuration.keys?.youtube ? "未设密钥" : "等待接入";
+      const fallback = !room ? "未设视频" : key === false ? "未设密钥" : "等待接入";
       chip.textContent = input?.startsWith("YouTube ")
         ? tr(input)
         : t("YouTube 弹幕 · {0}", tr(input || fallback));
@@ -63,7 +65,7 @@ function paintCollector(v, configuration, settingsRefreshed) {
   chip.classList.toggle("is-live", ready);
 }
 
-export function paintSession(v, configuration, active, settingsRefreshed) {
+export function paintSession(v, configuration, active) {
   const m = v.metrics;
   paintDeadline(active && v.phase !== "stopping" ? v.remaining_ms : null, v.limit_at);
   const estimate = el("estimateRow");
@@ -74,5 +76,5 @@ export function paintSession(v, configuration, active, settingsRefreshed) {
     m.credits != null ? t("{0} 积分", m.credits)
     : m.billed_seconds != null ? t("{0} 秒", m.billed_seconds_exact ?? m.billed_seconds)
     : v.phase === "ended" ? t("平台未回传金额") : "—";
-  paintCollector(v, configuration, settingsRefreshed);
+  paintCollector(v, configuration);
 }

@@ -33,7 +33,14 @@ function installDesk(t) {
 }
 
 function mockServer(t) {
-  let tick;
+  let tick, configReads = 0;
+  const delays = new Map();
+  function hold(t, path) {
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    delays.set(path, () => { started.resolve(); return release.promise; });
+    t.after(async () => { release.resolve(); await turn(); });
+    return { started: started.promise, release: release.resolve };
+  }
   const state = { phase: "idle", started: 0, events: [], metrics: {}, bgm_requests: [],
     boot_id: "first", douyin_generation: 1, collector_platform: "douyin", collector_room_configured: true };
   const settings = { avatar_id: "avatar", max_minutes: 7, estimate_cny_per_minute: 2.5,
@@ -44,13 +51,120 @@ function mockServer(t) {
   t.mock.method(globalThis, "setTimeout", () => 1);
   t.mock.method(globalThis, "fetch", async (path, opts) => {
     if (path instanceof URL) return new Response(await readFile(path));
-    if (path === "/api/config") return Response.json(config);
-    if (path === "/api/status") return Response.json(state);
+    if (path === "/api/config" || path === "/api/status") {
+      if (path === "/api/config") configReads++;
+      const response = Response.json(path === "/api/config" ? config : state);
+      const delay = delays.get(path);
+      delays.delete(path);
+      if (delay) await delay();
+      return response;
+    }
     if (["/api/tracks", "/api/dances", "/api/bgm"].includes(path)) return Response.json([]);
     if (path === "/api/start") starts.push(JSON.parse(opts.body));
     return Response.json({ message: "" });
   });
-  return { state, config, starts, tick: () => tick() };
+  return { state, config, starts, tick: () => tick(), hold, configReads: () => configReads };
+}
+
+async function connectedVideo(server, boot) {
+  const { loadConfig } = await import("../web/settings.js");
+  const { config, state } = server;
+  Object.assign(config, { boot_id: boot, douyin_generation: 1, youtube_generation: 1 });
+  Object.assign(config.settings, { live_platform: "youtube", youtube_video: "dQw4w9WgXcQ" });
+  config.keys.youtube = true;
+  Object.assign(state, { boot_id: boot, douyin_generation: 1, youtube_generation: 1, phase: "live",
+    collector_platform: "youtube", collector_room_configured: true, youtube_key_configured: true, input: "YouTube 已连接" });
+  await loadConfig();
+  await server.tick();
+}
+
+function assertBadge(el, label, ready = false) {
+  const chip = el("deskAudienceState");
+  assert.equal(chip.textContent, label);
+  assert.equal(chip.classList.contains("is-live"), ready);
+}
+
+async function checkReorderedSources(t, el, server, pollFirst) {
+  const settings = await import("../web/settings.js");
+  const { config, state, hold, tick } = server;
+  await connectedVideo(server, "order-" + pollFirst);
+  assertBadge(el, "YouTube 已连接", true);
+  const status = hold(t, "/api/status"), pendingPoll = tick();
+  await status.started;
+  Object.assign(state, { phase: "ended", input: "" });
+  const key = hold(t, "/api/config");
+  const row = el("keys").children.map(wrap => wrap.children[1])
+    .find(row => row.children[0].id === "key-llm");
+  row.children[0].value = "test-key";
+  const pendingKey = row.children[1].onclick();
+  await key.started;
+  const full = hold(t, "/api/config"), pendingFull = settings.loadConfig();
+  await full.started;
+  for (const video of ["abcdefghijk", "", "dQw4w9WgXcQ"]) {
+    config.settings.youtube_video = video;
+    config.youtube_generation++;
+    await settings.loadConfig();
+    assertBadge(el, video ? "YouTube 弹幕 · 等待接入" : "YouTube 弹幕 · 未设视频");
+  }
+  const replies = [[key, pendingKey], [full, pendingFull], [status, pendingPoll]];
+  for (const [gate, pending] of pollFirst ? replies.reverse() : replies) {
+    gate.release();
+    await pending;
+    assert.equal(settings.configuration.youtube_generation, 4);
+    assertBadge(el, "YouTube 弹幕 · 等待接入");
+  }
+  Object.assign(state, { phase: "live", input: "YouTube 已连接", youtube_generation: 4 });
+  await tick();
+  assertBadge(el, "YouTube 已连接", true);
+}
+
+async function checkRestart(t, el, server) {
+  const settings = await import("../web/settings.js");
+  const { config, state, hold, tick } = server;
+  await connectedVideo(server, "before-restart");
+  const status = hold(t, "/api/status"), pendingPoll = tick();
+  await status.started;
+  const full = hold(t, "/api/config"), pendingConfig = settings.loadConfig();
+  await full.started;
+  Object.assign(config, { boot_id: "after-restart", youtube_generation: 0, douyin_generation: 0 });
+  config.settings.youtube_video = "";
+  await settings.loadConfig();
+  assertBadge(el, "YouTube 弹幕 · 未设视频");
+  status.release();
+  await pendingPoll;
+  assertBadge(el, "YouTube 弹幕 · 未设视频");
+  full.release();
+  await pendingConfig;
+  assert.equal(settings.configuration.boot_id, "after-restart");
+  assertBadge(el, "YouTube 弹幕 · 未设视频");
+  Object.assign(state, { boot_id: "after-restart", douyin_generation: 0, youtube_generation: 1 });
+  await tick();
+  assertBadge(el, "YouTube 已连接", true);
+
+  // Status can also be the first response from a new instance.
+  const old = hold(t, "/api/config"), loading = settings.loadConfig();
+  await old.started;
+  Object.assign(config, { boot_id: "poll-first-restart", youtube_generation: 0 });
+  config.settings.youtube_video = "abcdefghijk";
+  Object.assign(state, { boot_id: config.boot_id, youtube_generation: 0, phase: "live", input: "YouTube 已连接" });
+  await tick();
+  assertBadge(el, "YouTube 已连接", true);
+  old.release();
+  await loading;
+  assert.equal(settings.configuration.boot_id, config.boot_id);
+  assertBadge(el, "YouTube 已连接", true);
+}
+
+async function checkRemoteKey(el, server) {
+  await connectedVideo(server, "remote-key");
+  const reads = server.configReads();
+  Object.assign(server.state, { phase: "ended", input: "", youtube_generation: 2, youtube_key_configured: false });
+  await server.tick();
+  assertBadge(el, "YouTube 弹幕 · 未设密钥");
+  Object.assign(server.state, { youtube_generation: 3, youtube_key_configured: true });
+  await server.tick();
+  assertBadge(el, "YouTube 弹幕 · 等待接入");
+  assert.equal(server.configReads(), reads);
 }
 
 async function checkCollector(el, state, config, tick) {
@@ -136,7 +250,7 @@ test("the desk uses the session deadline and rate, and reserves cloud billing fo
   let now = Date.UTC(2026, 0, 1, 12);
   t.mock.method(Date, "now", () => now);
   const { el, start } = installDesk(t);
-  const { state, config, starts, tick } = mockServer(t);
+  const server = mockServer(t), { state, config, starts, tick } = server;
   await import("../web/studio.js");
   await turn();
   assert.equal(el("limitClock").hidden, true);
@@ -201,4 +315,12 @@ test("the desk uses the session deadline and rate, and reserves cloud billing fo
 
   await t.test("collector badges follow the selected input and its observed connection",
     () => checkCollector(el, state, config, tick));
+  for (const pollFirst of [false, true]) {
+    await t.test("late settings, key refresh and status responses preserve the reselected video, poll first " + pollFirst,
+      { timeout: 5000 }, sub => checkReorderedSources(sub, el, server, pollFirst));
+  }
+  await t.test("old instance responses stay retired whether settings or status sees the new instance first",
+    { timeout: 5000 }, sub => checkRestart(sub, el, server));
+  await t.test("normal polling alone observes another desk's key removal and restoration",
+    () => checkRemoteKey(el, server));
 });

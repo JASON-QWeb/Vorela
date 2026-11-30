@@ -153,12 +153,21 @@ async fn status(State(app): S) -> Json<Value> {
     Json(v)
 }
 async fn settings(State(app): S) -> Api<Json<Value>> {
-    let mut keys = serde_json::Map::new();
-    let mut secrets = config::Keys::default();
-    for n in config::KEY_NAMES {
-        keys.insert(n.into(), json!(secrets.get(n)?.is_some()));
-    }
-    let (cfg, douyin_generation, youtube_generation) = app.config_with_collector_generations();
+    let (cfg, keys, douyin_generation, youtube_generation) = {
+        let cfg = lock(&app.conf);
+        let mut keys = serde_json::Map::new();
+        let mut secrets = config::Keys::default();
+        for n in config::KEY_NAMES {
+            keys.insert(n.into(), json!(secrets.get(n)?.is_some()));
+        }
+        let view = lock(&app.view);
+        (
+            cfg.clone(),
+            keys,
+            view.douyin_generation,
+            view.youtube_generation,
+        )
+    };
     Ok(Json(
         json!({"settings":cfg,"boot_id":app.boot_id,"douyin_generation":douyin_generation,"youtube_generation":youtube_generation,"keys":keys,"avatar":app.dir.join("avatar.image").is_file(),
         "ffmpeg":audio::ffmpeg().is_some(),"unconfirmed":app.dir.join("open-session.json").is_file(),"data_dir":app.dir}),

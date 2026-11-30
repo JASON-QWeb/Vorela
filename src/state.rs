@@ -77,6 +77,8 @@ pub struct View {
     pub douyin_generation: u64,
     pub collector_platform: String,
     pub collector_room_configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube_key_configured: Option<bool>,
     pub pending: u32,
     pub voice_busy: bool,
     pub singing: bool,
@@ -366,6 +368,8 @@ impl Inner {
         self.config_changed.send_modify(|v| *v += 1);
     }
     pub fn store_key(&self, name: &str, value: &str) -> Result<()> {
+        // Publish the effective credential and its source generation together to readers.
+        let _cfg = lock(&self.conf);
         config::store_key(name, value)?;
         match name {
             "douyin" => lock(&self.view).invalidate_douyin(),
@@ -405,7 +409,10 @@ impl Inner {
             v.collector_platform.clone_from(&cfg.live_platform);
             v.collector_room_configured = match cfg.live_platform.as_str() {
                 "douyin" => !cfg.douyin_room.trim().is_empty(),
-                "youtube" => !cfg.youtube_video.trim().is_empty(),
+                "youtube" => {
+                    v.youtube_key_configured = config::key("youtube").ok().map(|key| key.is_some());
+                    !cfg.youtube_video.trim().is_empty()
+                }
                 _ => false,
             };
             v

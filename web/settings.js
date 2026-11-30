@@ -89,6 +89,31 @@ export function confirmAction(title, desc, verb) {
   });
 }
 export let configuration;
+export let deskBoot;
+const retiredBoots = new Set();
+let configRequests = 0, lastFormLoad = 0, latestConfig;
+
+// Config and status may be in flight across the same restart.
+export function acceptDeskBoot(startedOn, boot) {
+  if (!boot || boot === deskBoot) return true;
+  if (retiredBoots.has(boot) || startedOn !== deskBoot) return false;
+  if (deskBoot) retiredBoots.add(deskBoot);
+  deskBoot = boot;
+  return true;
+}
+
+function newestConfig(data, request) {
+  const previous = latestConfig?.data;
+  if (previous && previous.boot_id === data.boot_id) {
+    const douyin = (data.douyin_generation ?? 0) - (previous.douyin_generation ?? 0);
+    const youtube = (data.youtube_generation ?? 0) - (previous.youtube_generation ?? 0);
+    if (douyin < 0 || youtube < 0 || (douyin === 0 && youtube === 0 && request < latestConfig.request)) {
+      return previous;
+    }
+  }
+  latestConfig = { data, request };
+  return data;
+}
 const liveAudio = liveAudioSaver({
   write: patch => api("/api/audio-live", patch, "POST", AbortSignal.timeout(8000)),
   syncForm(patch) {
@@ -144,7 +169,7 @@ function syncKeys(keys) {
       try {
         await api("/api/key/" + name, { value: input.value }, "PUT");
         input.value = "";
-        await refreshKeys();
+        await loadConfig({ keysOnly: true });
         notify(t("凭据已保存"));
       } catch (e) {
         notify(e.message);
@@ -160,7 +185,7 @@ function syncKeys(keys) {
         if (!(await confirmAction(t("移除凭据"), t("从项目 .env 文件中移除此密钥。"), t("移除")))) return;
         try {
           await api("/api/key/" + name, { value: "" }, "PUT");
-          await refreshKeys();
+          await loadConfig({ keysOnly: true });
         } catch (e) {
           notify(e.message);
         }
@@ -172,8 +197,7 @@ function syncKeys(keys) {
   }
 }
 
-async function refreshKeys() {
-  const d = await api("/api/config");
+function applyKeys(d) {
   configuration.keys = d.keys;
   configuration.boot_id = d.boot_id;
   configuration.douyin_generation = d.douyin_generation;
@@ -232,9 +256,25 @@ async function loadPrompt(lang, id = configuration.settings.prompt_profile) {
   showPrompt();
 }
 
-export async function loadConfig() {
+export async function loadConfig({ keysOnly = false } = {}) {
+  const request = ++configRequests, startedOn = deskBoot;
   const overlay = liveAudio.overlay();
-  const d = await api("/api/config");
+  const response = await api("/api/config");
+  if (!acceptDeskBoot(startedOn, response.boot_id)) {
+    // On first load a different boot may have answered the other request first.
+    if (startedOn !== deskBoot && (!retiredBoots.has(response.boot_id) || configuration?.boot_id !== deskBoot)) {
+      return loadConfig({ keysOnly });
+    }
+    return configuration;
+  }
+  const d = newestConfig(response, request);
+  // A pending form load can use a newer key refresh's full snapshot once.
+  if (d !== response && (keysOnly || request < lastFormLoad || d === configuration)) return configuration;
+  if (keysOnly && configuration) {
+    applyKeys(d);
+    return configuration;
+  }
+  lastFormLoad = Math.max(lastFormLoad, request);
   Object.assign(d.settings, overlay());
   const profileChanged = d.settings.prompt_profile !== configuration?.settings.prompt_profile;
   configuration = d;
