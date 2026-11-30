@@ -520,6 +520,12 @@ button.danger {
   box-shadow: var(--shadow-pill);
 }
 
+.live-controls .btn-chip[aria-pressed="true"] {
+  color: var(--live-ink);
+  background: var(--live-bg);
+  border-color: var(--live);
+}
+
 .cut {
   border-radius: var(--r-pill);
   padding: 5px 12px;

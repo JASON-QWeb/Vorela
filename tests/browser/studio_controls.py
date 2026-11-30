@@ -154,10 +154,37 @@ class StudioControls(unittest.TestCase):
         expect(line).to_have_value(text + "字")
         line.fill("\u0085" + text + "\u3000")
         expect(page.locator("#charCount")).to_have_text("600 / 600")
+
+        thanks = page.get_by_role("button", name="自动谢礼", exact=True)
+        expect(thanks).to_have_attribute("aria-pressed", "true")
+        with page.expect_response("**/api/live-controls") as controls:
+            thanks.click()
+        self.assertTrue(controls.value.ok)
+        self.assertEqual(controls.value.request.post_data_json, {"auto_thank_gifts": False})
+
+        page.get_by_role("button", name="设置", exact=True).click()
+        expect(page.locator("[name=auto_thank_gifts]")).not_to_be_checked()
+        page.locator("#livePlatform").select_option("douyin")
+        with page.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "PATCH") as save:
+            page.get_by_role("button", name="保存设置").click()
+        self.assertTrue(save.value.ok)
+        self.assertEqual(save.value.request.post_data_json, {"live_platform": "douyin"})
+        expect(page.locator("#notice")).to_have_text("设置已保存")
+        page.get_by_role("button", name="直播台", exact=True).click()
+        expect(thanks).to_have_attribute("aria-pressed", "false")
+        expect(line).to_have_value("\u0085" + text + "\u3000")
         page.route("**/api/preview/reply", lambda route: route.abort())
         with page.expect_request("**/api/preview/reply") as preview:
             audition.click()
         self.assertEqual(preview.value.post_data_json, {"text": text, "viewer": viewer})
+
+        gift = "玫瑰 · 星光"
+        page.get_by_role("textbox", name="模拟礼物名称").fill(gift)
+        page.get_by_role("spinbutton", name="模拟礼物数量").fill("2")
+        page.get_by_role("button", name="模拟送礼").click()
+        gift_row = page.locator("#audienceFeed .event").filter(has_text=gift)
+        gift_row.get_by_role("button", name="填入").click()
+        expect(line).to_have_value(f"谢谢你送的{gift}×2！")
 
 
 if __name__ == "__main__":

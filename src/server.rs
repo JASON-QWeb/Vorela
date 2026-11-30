@@ -164,6 +164,10 @@ fn web_assets() -> Router<App> {
             js(include_str!("../web/studio-library.js")),
         )
         .route(
+            "/studio-controls.js",
+            js(include_str!("../web/studio-controls.js")),
+        )
+        .route(
             "/studio-monitor.js",
             js(include_str!("../web/studio-monitor.js")),
         )

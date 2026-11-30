@@ -245,6 +245,25 @@
                 <audio id="audio" controls hidden></audio>
               </div>
             </section>
+            <section class="bento-cell live-controls" aria-labelledby="h-controls">
+              <div class="cell-top">
+                <h2 id="h-controls">直播调控</h2>
+                <label class="mode-picker"><span>弹幕模式</span>
+                  <select id="liveAudienceMode" disabled>
+                    <option value="review">仅显示</option>
+                    <option value="read">自动朗读</option>
+                    <option value="reply">自动回复</option>
+                  </select>
+                </label>
+              </div>
+              <div class="desk-chips">
+                <button type="button" class="btn-chip" data-live-control="auto_thank_gifts" aria-pressed="false" disabled>自动谢礼</button>
+                <button type="button" class="btn-chip" data-live-control="auto_sing" aria-pressed="false" disabled>自动唱歌</button>
+                <button type="button" class="btn-chip" data-live-control="song_requests" aria-pressed="false" disabled>弹幕点歌</button>
+                <button type="button" class="btn-chip" data-live-control="auto_welcome" aria-pressed="false" disabled>定时欢迎</button>
+                <button type="button" class="btn-chip" data-live-control="welcome_joins" aria-pressed="false" disabled>进房欢迎</button>
+              </div>
+            </section>
             <section class="bento-cell" aria-labelledby="h-inbox">
               <div class="cell-top"><h2 id="h-inbox">实时弹幕与礼物队列</h2></div>
               <div id="audienceFeed" class="event-list"><div class="empty-events">等待弹幕或礼物</div></div>

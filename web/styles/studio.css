@@ -791,6 +791,9 @@ audio {
   padding-top: 2px;
 }
 
-.desk-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.desk-chips, .mode-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.live-controls .cell-top { flex-wrap: wrap; }
+.mode-picker { color: var(--body); font-size: 12px; }
+.mode-picker select { width: auto; padding-block: 4px; }
 .readiness { margin-top: 12px; }
 .readiness .status-chip { white-space: normal; overflow-wrap: anywhere; }

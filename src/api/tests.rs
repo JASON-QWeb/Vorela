@@ -1,4 +1,4 @@
-use super::*;
+use super::{live_controls::audio_live, *};
 use crate::state::{Inner, StageSong};
 use std::time::Duration;
 
