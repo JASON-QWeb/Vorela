@@ -52,7 +52,7 @@ def template(s):
 def backend():
     found = {}
     for path in sorted(glob("src/**/*.rs", recursive=True)):
-        if path.endswith(("douyin/recorded.rs", "/tests.rs")):
+        if "/tests/" in path or path.endswith(("douyin/recorded.rs", "/tests.rs")):
             continue
         text = io.open(path, encoding="utf-8").read()
         tests = re.search(r"#\[cfg\(test\)\]\s*mod tests", text)
@@ -95,9 +95,7 @@ def page():
 
 def scripts():
     found = {}
-    for path in ("web/settings.js", "web/studio.js", "web/studio-audience.js", "web/studio-library.js",
-                 "web/studio-controls.js", "web/online-bgm.js", "web/studio-dance.js", "web/studio-monitor.js",
-                 "web/stage.js", "web/stage-dance.js", "web/stage-events.js", "web/stage-song.js", "web/stage-frame.js", "web/live-audio.js"):
+    for path in sorted(glob("web/*.js")):
         for n, line in enumerate(io.open(path, encoding="utf-8").read().splitlines(), 1):
             if line.strip().startswith("//"):
                 continue

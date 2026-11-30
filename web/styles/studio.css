@@ -377,47 +377,6 @@ audio {
   border-radius: var(--r-control);
 }
 
-/* ==========================================================================
-   CELL 3: SESSION TELEMETRY
-   ========================================================================== */
-.facts {
-  margin: 0;
-  padding: 0;
-  flex: 1 1 auto;
-}
-
-.facts > div {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 16px;
-  padding: 11px 0;
-  border-bottom: 1px solid var(--hairline);
-}
-
-.facts > div:first-child {
-  padding-top: 4px;
-}
-
-.facts > div:last-child {
-  border-bottom: 0;
-}
-
-.facts dt {
-  font-size: 13px;
-  color: var(--body);
-  flex-shrink: 0;
-}
-
-.facts dd {
-  margin: 0;
-  text-align: right;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--ink);
-  overflow-wrap: anywhere;
-}
-
 .panel-extra {
   margin-top: 14px;
   padding: 12px 14px;

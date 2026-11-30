@@ -7,6 +7,9 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+mod settlement;
+pub use settlement::SessionStatus;
+
 const API: &str = "https://api.vidu.cn";
 pub fn id(v: &Value) -> Option<String> {
     v.as_str()
@@ -74,7 +77,12 @@ pub async fn created(r: reqwest::Response) -> Result<Created> {
         });
     Ok(Created { id: live_id, rtc })
 }
-pub async fn query(app: &App, key: &str, live_id: &str, recording: bool) -> Result<Value> {
+pub async fn query<T: serde::de::DeserializeOwned>(
+    app: &App,
+    key: &str,
+    live_id: &str,
+    recording: bool,
+) -> Result<T> {
     valid_id(live_id)?;
     let suffix = if recording { "/recording" } else { "" };
     let r = app

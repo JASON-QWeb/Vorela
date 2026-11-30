@@ -7,6 +7,7 @@ const EMBEDDED: &[&str] = &[
     "/studio-audience.js",
     "/studio-library.js",
     "/studio-controls.js",
+    "/studio-session.js",
     "/settings.js",
     "/i18n.js",
     "/i18n-en.json",

@@ -221,7 +221,32 @@ pub async fn serve(
     key: &str,
     rx: &mut queue::Receiver,
 ) -> Result<()> {
-    serve_link(Link::open(id, key).await?, app, run, rx).await
+    let link = tokio::select! {
+        biased;
+        _ = run.stop.cancelled() => return Ok(()),
+        link = Link::open(id, key) => link?,
+    };
+    serve_link(link, app, run, rx).await
+}
+
+fn mark_ready(app: &App, run: &Run) -> bool {
+    let _media = crate::media::Media::lock(app);
+    if run.stop.is_cancelled() {
+        return false;
+    }
+    let t = now();
+    for last in [
+        &run.last_activity_ms,
+        &run.last_song_end_ms,
+        &run.last_ambient_ms,
+    ] {
+        use std::sync::atomic::Ordering;
+        let _ = last.compare_exchange(0, t, Ordering::SeqCst, Ordering::Relaxed);
+    }
+    app.phase("live", "云端会话已就绪");
+    run.thanks_ready.notify_one();
+    app.event("连线", "数字人信令已就绪");
+    true
 }
 
 async fn serve_link(mut l: Link, app: &App, run: &Run, rx: &mut queue::Receiver) -> Result<()> {
@@ -252,30 +277,8 @@ async fn serve_link(mut l: Link, app: &App, run: &Run, rx: &mut queue::Receiver)
                 match incoming(&mut l, app, message).await? {
                     Update::Ready if !ready => {
                         l.clear_stale_audio(&mut epoch).await?;
-                        ready = true;
+                        ready = mark_ready(app, run);
                         retry = None;
-                        let t = now();
-                        let _ = run.last_activity_ms.compare_exchange(
-                            0,
-                            t,
-                            std::sync::atomic::Ordering::SeqCst,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        let _ = run.last_song_end_ms.compare_exchange(
-                            0,
-                            t,
-                            std::sync::atomic::Ordering::SeqCst,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        let _ = run.last_ambient_ms.compare_exchange(
-                            0,
-                            t,
-                            std::sync::atomic::Ordering::SeqCst,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        { let _media = crate::media::Media::lock(app); app.phase("live", "云端会话已就绪"); }
-                        run.thanks_ready.notify_one();
-                        app.event("连线", "数字人信令已就绪");
                     }
                     Update::Retry => retry = Some(Instant::now() + Duration::from_secs(1)),
                     Update::End => return Ok(()),
@@ -305,6 +308,20 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
+
+    #[test]
+    fn a_ready_ack_after_stop_cannot_publish_live() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = crate::state::Inner::new(dir.path().into())?;
+        let (run, _rx) = Run::new();
+        *lock(&app.run) = Some(run.clone());
+        crate::session::stop(&app)?;
+        assert!(!mark_ready(&app, &run));
+        let view = app.snapshot();
+        assert_eq!(view.phase, "stopping");
+        assert_eq!(view.events.len(), 1);
+        Ok(())
+    }
 
     async fn local_socket() -> Result<(Link, WebSocketStream<TcpStream>)> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;

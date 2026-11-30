@@ -1,0 +1,55 @@
+/* ==========================================================================
+   CELL 3: SESSION TELEMETRY
+   ========================================================================== */
+.facts {
+  margin: 0;
+  padding: 0;
+  flex: 1 1 auto;
+}
+
+.clock-pill.is-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-ink);
+}
+#limitClock { gap: 0; }
+#limitWarning:not(:empty) + #limitTime:not(:empty) { margin-inline-start: 6px; }
+#deskAudienceState {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.facts > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.facts > div:first-child {
+  padding-top: 4px;
+}
+
+.facts > div:last-child {
+  border-bottom: 0;
+}
+
+.facts dt {
+  font-size: 13px;
+  color: var(--body);
+  flex-shrink: 0;
+}
+
+.facts dd {
+  margin: 0;
+  text-align: right;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}

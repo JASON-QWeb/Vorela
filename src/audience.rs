@@ -470,7 +470,8 @@ fn youtube_message(item: &Value) -> Option<Incoming> {
         text: text.into(),
     })
 }
-async fn listen(app: &App, video: &str, credential: &str) -> Result<()> {
+async fn listen(input: &YoutubeInput<'_>, video: &str, credential: &str) -> Result<()> {
+    let app = input.app;
     let info = fetch(
         app,
         "videos",
@@ -482,7 +483,6 @@ async fn listen(app: &App, video: &str, credential: &str) -> Result<()> {
         .pointer("/items/0/liveStreamingDetails/activeLiveChatId")
         .and_then(Value::as_str)
         .context("该视频未开放实时聊天或尚未开播")?;
-    lock(&app.view).input = "YouTube 已连接".into();
     let mut cursor = String::new();
     let mut fails = 0;
     loop {
@@ -496,11 +496,15 @@ async fn listen(app: &App, video: &str, credential: &str) -> Result<()> {
         }
         let page = match fetch(app, "liveChat/messages", &query, credential).await {
             Ok(v) => {
+                if cursor.is_empty() || fails > 0 {
+                    input.status("YouTube 已连接");
+                }
                 fails = 0;
                 v
             }
             Err(e) if fails < 3 => {
                 fails += 1;
+                input.status("YouTube 弹幕重连中");
                 app.event("弹幕", format!("{e}，稍后重试"));
                 tokio::time::sleep(Duration::from_secs(5 * fails)).await;
                 continue;
@@ -530,196 +534,64 @@ async fn listen(app: &App, video: &str, credential: &str) -> Result<()> {
     }
     Ok(())
 }
-pub async fn youtube(app: App, stop: CancellationToken) {
-    let c = app.config();
-    if c.live_platform != "youtube" || c.youtube_video.is_empty() {
-        return;
+
+struct YoutubeInput<'a> {
+    app: &'a App,
+    generation: u64,
+}
+
+impl YoutubeInput<'_> {
+    fn status(&self, text: &str) {
+        let mut view = lock(&self.app.view);
+        if view.youtube_generation == self.generation {
+            text.clone_into(&mut view.input);
+        }
     }
-    let work = async {
-        let k = key("youtube")?.context("请配置 YouTube Data API 密钥")?;
-        listen(&app, &c.youtube_video, &k).await
-    };
+}
+
+impl Drop for YoutubeInput<'_> {
+    fn drop(&mut self) {
+        // JoinSet teardown can abort the collector while its HTTP request is pending.
+        self.status("");
+    }
+}
+
+async fn track_youtube(
+    input: &YoutubeInput<'_>,
+    stop: CancellationToken,
+    listen: impl Future<Output = Result<()>>,
+) {
+    input.status("YouTube 弹幕连接中");
     tokio::select! {
+        biased;
         _ = stop.cancelled() => (),
-        result = work => {
+        result = listen => {
             let msg = match result {
                 Ok(()) => "YouTube 聊天已结束".into(),
                 Err(e) => e.to_string(),
             };
-            lock(&app.view).input = msg.clone();
-            app.event("弹幕", msg);
+            input.status(&msg);
+            input.app.event("弹幕", msg);
+            stop.cancelled().await;
         }
     }
+}
+
+pub async fn youtube(app: App, stop: CancellationToken) {
+    let (c, _, generation) = app.config_with_collector_generations();
+    if c.live_platform != "youtube" || c.youtube_video.is_empty() {
+        return;
+    }
+    let input = YoutubeInput {
+        app: &app,
+        generation,
+    };
+    track_youtube(&input, stop, async {
+        let k = key("youtube")?.context("请配置 YouTube Data API 密钥")?;
+        listen(&input, &c.youtube_video, &k).await
+    })
+    .await;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::state::Inner;
-
-    #[test]
-    fn skips_english_usernames_only_in_chinese_mode() {
-        assert!(has_english("Mike"));
-        assert!(has_english("小柔fans"));
-        assert!(!has_english("小明123"));
-        assert_eq!(sanitize_author("小柔fans", false), None);
-        assert_eq!(sanitize_author("小明", false).as_deref(), Some("小明"));
-        assert_eq!(sanitize_author("Mike", true).as_deref(), Some("Mike"));
-    }
-
-    #[test]
-    fn accepts_unified_douyin_tiktok_and_legacy_events() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Inner::new(dir.path().to_path_buf()).unwrap();
-
-        let join_en = Incoming {
-            id: "j1".into(),
-            author: "Mike_99".into(),
-            viewer_id: None,
-            text: String::new(),
-            gift: false,
-            kind: Some("join".into()),
-            platform: Some("douyin".into()),
-            gift_name: None,
-            gift_count: None,
-        };
-        assert!(receive(&app, join_en, "local").unwrap());
-        let events = lock(&app.view).events.clone();
-        assert!(events.back().unwrap().text.contains("已跳过英文用户名"));
-        assert_eq!(
-            serde_json::json!(events.back()).as_object().unwrap().len(),
-            3
-        );
-
-        let gift_tt = Incoming {
-            id: "g1".into(),
-            author: "Alice".into(),
-            viewer_id: None,
-            text: "Encore · please".into(),
-            gift: false,
-            kind: Some("gift".into()),
-            platform: Some("tiktok".into()),
-            gift_name: Some("Rose · Gold".into()),
-            gift_count: Some(5),
-        };
-        assert!(receive(&app, gift_tt, "local").unwrap());
-        let events = lock(&app.view).events.clone();
-        let gift = serde_json::json!(events.back());
-        assert_eq!(gift["kind"], "TikTok·礼物");
-        assert_eq!(gift["text"], "Alice · Rose · Gold×5 · Encore · please");
-        assert_eq!(gift["author"], "Alice");
-        assert_eq!(gift["raw_text"], "Rose · Gold×5 · Encore · please");
-        assert_eq!(gift["gift_name"], "Rose · Gold");
-        assert_eq!(gift["gift_count"], 5);
-
-        // Legacy payload without kind/platform still works
-        let legacy: Incoming =
-            serde_json::from_str(r#"{"id":"l1","author":"小明","text":"晚上好","gift":false}"#)
-                .unwrap();
-        assert!(receive(&app, legacy, "local").unwrap());
-        let chat = serde_json::json!(app.snapshot().events.back());
-        assert_eq!(chat["text"], "小明 · 晚上好");
-        assert_eq!(chat["author"], "小明");
-        assert_eq!(chat["raw_text"], "晚上好");
-        assert_ne!(chat["seq"], gift["seq"]);
-        assert!(chat.get("gift_name").is_none() && chat.get("gift_count").is_none());
-        // Duplicate id is ignored
-        let dup: Incoming =
-            serde_json::from_str(r#"{"id":"l1","author":"小明","text":"晚上好","gift":false}"#)
-                .unwrap();
-        assert!(!receive(&app, dup, "local").unwrap());
-
-        let legacy_gift = serde_json::from_value(serde_json::json!({
-            "id":"l2", "author":"小明", "text":"花 · 束", "gift":true
-        }))
-        .unwrap();
-        assert!(receive(&app, legacy_gift, "local").unwrap());
-        let gift = serde_json::json!(app.snapshot().events.back());
-        assert_eq!(gift["text"], "小明 · 花 · 束");
-        assert_eq!(gift["raw_text"], "花 · 束");
-        assert_eq!(gift["gift_name"], "花 · 束");
-        assert_eq!(gift["gift_count"], 1);
-    }
-
-    fn send_song_gifts(app: &App) {
-        for (id, author, name, count) in [
-            ("g-1", "小明", "玫瑰", 2),
-            ("g-2", "小明", "玫瑰", 3),
-            ("g-3", "Bob88", "火箭", 1),
-        ] {
-            receive(
-                app,
-                Incoming {
-                    id: id.into(),
-                    author: author.into(),
-                    viewer_id: None,
-                    text: String::new(),
-                    gift: true,
-                    kind: Some("gift".into()),
-                    platform: Some("douyin".into()),
-                    gift_name: Some(name.into()),
-                    gift_count: Some(count),
-                },
-                "local",
-            )
-            .unwrap();
-        }
-    }
-
-    fn join(app: &App, id: &str, author: &str) {
-        receive(
-            app,
-            Incoming {
-                id: id.into(),
-                author: author.into(),
-                viewer_id: None,
-                text: String::new(),
-                gift: false,
-                kind: Some("join".into()),
-                platform: Some("douyin".into()),
-                gift_name: None,
-                gift_count: None,
-            },
-            "local",
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn buffers_gifts_while_singing_and_does_not_interrupt_with_joins() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Inner::new(dir.path().to_path_buf()).unwrap();
-        let (run, _rx) = crate::session::Run::new();
-        run.singing.store(true, Ordering::SeqCst);
-        run.busy.store(true, Ordering::SeqCst);
-        *lock(&app.run) = Some(run.clone());
-        app.phase("live", "ready");
-
-        // While singing: join does not enqueue, gifts go to song_gifts buffer
-        join(&app, "j-sing", "小美");
-        assert!(run.offers.pop(&app, false).is_none());
-
-        send_song_gifts(&app);
-        // Not sent to live gift speech queue yet!
-        assert!(run.offers.pop(&app, true).is_none());
-        let buffered = lock(&run.song_gifts).clone();
-        assert_eq!(buffered.len(), 2);
-        assert_eq!(buffered[0].author.as_deref(), Some("小明"));
-        assert_eq!(buffered[0].count, 5);
-        assert_eq!(buffered[1].author, None); // Bob88 redacted in zh mode
-        assert_eq!(buffered[1].gift_name, "火箭");
-
-        // When idle (not singing, not busy): Chinese join enqueues welcome, English join skipped
-        run.singing.store(false, Ordering::SeqCst);
-        run.busy.store(false, Ordering::SeqCst);
-        join(&app, "j-en-idle", "Kevin");
-        assert!(run.offers.pop(&app, false).is_none());
-
-        join(&app, "j-zh-idle", "阿花");
-        assert!(run.offers.pop(&app, false).is_some());
-
-        // Second join immediately after is skipped by cooldown
-        join(&app, "j-zh-cd", "阿强");
-        assert!(run.offers.pop(&app, false).is_none());
-    }
-}
+mod tests;

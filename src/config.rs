@@ -30,6 +30,7 @@ pub struct Settings {
     pub action_library: String,
     pub resolution: String,
     pub max_minutes: u32,
+    pub estimate_cny_per_minute: f64,
     pub live_language: String,
     pub tts_mode: String,
     pub tts_endpoint: String,
@@ -81,6 +82,7 @@ impl Default for Settings {
             action_library: String::new(),
             resolution: "720p".into(),
             max_minutes: 5,
+            estimate_cny_per_minute: 1.875,
             live_language: "zh".into(),
             tts_mode: "mlx".into(),
             tts_endpoint: LOCAL_TTS.into(),
@@ -212,6 +214,11 @@ impl Settings {
         ensure!(
             (1..=1440).contains(&self.max_minutes),
             "连线时限为 1 至 1440 分钟"
+        );
+        ensure!(
+            self.estimate_cny_per_minute >= 0.0
+                && (self.estimate_cny_per_minute * f64::from(self.max_minutes)).is_finite(),
+            "估算单价须为非负数，且时限内的费用须可计算"
         );
         ensure!(
             ["720p", "1080p", "2k"].contains(&self.resolution.as_str()),
@@ -652,6 +659,7 @@ mod tests {
         let mut old = serde_json::to_value(Settings::default()).unwrap();
         let fields = old.as_object_mut().unwrap();
         for name in [
+            "estimate_cny_per_minute",
             "actions",
             "action_gap",
             "song_requests",
@@ -679,6 +687,7 @@ mod tests {
         }
         let loaded: Settings = serde_json::from_value(old).unwrap();
         loaded.validate().unwrap();
+        assert_eq!(loaded.estimate_cny_per_minute, 1.875);
         assert!(loaded.actions.is_empty());
         assert!(!loaded.song_requests);
         assert_eq!(loaded.action_gap, Settings::default().action_gap);
@@ -696,6 +705,17 @@ mod tests {
         assert_eq!(loaded.prompt_profile, "xiaorou");
         assert!(!loaded.singing_action.contains("闭眼"));
         assert!(!loaded.singing_action.contains("陶醉"));
+    }
+
+    #[test]
+    fn estimated_rate_must_be_nonnegative_and_give_a_finite_session_estimate() {
+        for rate in [0.0, 2.75, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            let cfg = Settings {
+                estimate_cny_per_minute: rate,
+                ..Settings::default()
+            };
+            assert_eq!(cfg.validate().is_ok(), rate == 0.0 || rate == 2.75);
+        }
     }
 
     #[test]

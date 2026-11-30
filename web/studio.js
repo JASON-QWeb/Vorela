@@ -4,6 +4,7 @@ import { loadDances, paintDance } from "./studio-dance.js";
 import { monitorFrames } from "./studio-monitor.js";
 import { setupLibrary, timespan } from "./studio-library.js";
 import { setupOnlineBgm } from "./online-bgm.js";
+import { estimatedSpend, paintSession } from "./studio-session.js";
 import { t, tr, lang, setLang } from "./i18n.js";
 import {
   el,
@@ -18,6 +19,8 @@ import {
   setupConfig,
   loadConfig,
   configuration,
+  acceptDeskBoot,
+  deskBoot,
   voiceStatus,
   servicesStarting,
   obsApp,
@@ -170,14 +173,6 @@ function paintMetrics(v) {
       m.output_height +
       (m.output_fps != null ? " · " + m.output_fps.toFixed(1) + " fps" : "")
     : "—";
-  el("bill").textContent =
-    m.credits != null
-      ? t("{0} 积分", m.credits)
-      : m.billed_seconds != null
-        ? t("{0} 秒", m.billed_seconds)
-        : v.phase === "ended"
-          ? t("平台未回传金额")
-          : "—";
 }
 
 function bgmLabel(v) {
@@ -197,9 +192,6 @@ function paint(v) {
   state = v;
   paintLibrary(v);
   const live = v.phase === "live";
-  const douyin = el("douyinState");
-  douyin.textContent = v.douyin ? t("抖音弹幕 · {0}", tr(v.douyin)) : "";
-  douyin.classList.toggle("is-ready", /弹幕已接入/.test(v.douyin));
   el("phase").textContent = names[v.phase] ? t(names[v.phase]) : v.phase;
   el("lamp").className = live ? "live" : busy() || v.phase === "unconfirmed" ? "warn" : "";
   el("start").hidden = busy();
@@ -218,7 +210,7 @@ function paint(v) {
   el("outputState").textContent = v.output ? tr(v.output) : t("舞台未打开");
   const stageDot = el("stageDot");
   if (stageDot) stageDot.classList.toggle("is-ready", !!v.output);
-  el("clock").textContent = v.started ? timespan((v.ended || Date.now()) - v.started) : "00:00:00";
+  el("clock").textContent = timespan(v.elapsed_ms ?? (v.started && v.ended ? v.ended - v.started : 0));
   el("pending").textContent = v.singing
     ? t("{0} · 演唱《{1}》", v.pending, v.current_song || t("曲目"))
     : v.voice_busy
@@ -238,6 +230,7 @@ function paint(v) {
     }
   }
   paintMetrics(v);
+  paintSession(v, configuration, busy());
   el("recovery").hidden = v.phase !== "unconfirmed";
   el("recordRow").hidden = !(v.phase === "ended" && configuration?.settings.recording);
   paintEvents(v, restarted);
@@ -247,9 +240,10 @@ async function tick(refresh = false) {
   if (statusRequest && !refresh) return;
   statusRequest?.abort();
   const poll = statusRequest = new AbortController();
+  const startedOn = deskBoot;
   try {
     const v = await api("/api/status", undefined, "GET", poll.signal);
-    if (poll.signal.aborted) return;
+    if (poll.signal.aborted || !acceptDeskBoot(startedOn, v.boot_id)) return;
     paint(v);
     timer++;
     if (document.hidden) monitor.cancel();
@@ -279,21 +273,24 @@ setupConfig(() => {
 action("chooseRole", () => tab("config"));
 
 action("start", async () => {
-  if (!configuration.keys.vidu || (!configuration.avatar && !configuration.settings.avatar_id)) {
+  const saved = await api("/api/config");
+  if (!saved.keys.vidu || (!saved.avatar && !saved.settings.avatar_id)) {
     tab("config");
     notify(t("开播需填写 Vidu 密钥，并上传角色图或填写形象 ID"));
     return;
   }
-  const min = configuration.settings.max_minutes;
+  const { max_minutes, estimate_cny_per_minute } = saved.settings;
+  const confirmed_terms = { max_minutes, estimate_cny_per_minute };
+  const estimate = estimatedSpend(max_minutes, estimate_cny_per_minute);
   if (
     !(await confirmAction(
       t("开始云端连线"),
-      t("当前时限 {0} 分钟。按组件版公开价折合约 ¥{1}，实际结算以 Vidu 为准。", min, (min * 1.875).toFixed(2)),
+      t("当前时限 {0} 分钟，估算单价 ¥{1}/分钟，估算费用{2}。实际结算以 Vidu 为准。", max_minutes, estimate_cny_per_minute, estimate),
       t("开始连线"),
     ))
   )
     return;
-  await api("/api/start", { keep_events: !!el("keepEventsOnStart")?.checked });
+  await api("/api/start", { confirmed_terms, keep_events: !!el("keepEventsOnStart")?.checked });
   await tick();
 });
 

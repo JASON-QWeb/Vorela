@@ -168,6 +168,10 @@ fn web_assets() -> Router<App> {
             js(include_str!("../web/studio-controls.js")),
         )
         .route(
+            "/studio-session.js",
+            js(include_str!("../web/studio-session.js")),
+        )
+        .route(
             "/studio-monitor.js",
             js(include_str!("../web/studio-monitor.js")),
         )
@@ -200,6 +204,7 @@ fn web_assets() -> Router<App> {
                 concat!(
                     include_str!("../web/styles/base.css"),
                     include_str!("../web/styles/studio.css"),
+                    include_str!("../web/styles/session.css"),
                     include_str!("../web/styles/settings.css"),
                     include_str!("../web/styles/dialogs-and-layout.css"),
                 )

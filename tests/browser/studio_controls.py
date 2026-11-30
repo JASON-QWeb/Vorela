@@ -38,9 +38,13 @@ class StudioControls(unittest.TestCase):
         cls.settings_file = data / "settings.json"
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
         subprocess.run(["cargo", "build", "--locked", "--target-dir", target], cwd=ROOT, check=True)
+        # These tests exercise adding and removing credentials in the temporary .env.
+        external_keys = {"VORELA_YOUTUBE_KEY", "AVATAR3D_YOUTUBE_KEY", "YOUTUBE_API_KEY",
+                         "VORELA_VIDU_KEY", "AVATAR3D_VIDU_KEY", "VIDU_API_KEY", "VIDU_KEY"}
+        env = {k: v for k, v in os.environ.items() if k not in external_keys}
         server = stack.enter_context(subprocess.Popen(
             [target / "debug/vorela", "--no-open"], cwd=ROOT, stdout=subprocess.PIPE, text=True,
-            env={**os.environ, "VORELA_PORT": "0", "VORELA_DATA_DIR": str(data),
+            env={**env, "VORELA_PORT": "0", "VORELA_DATA_DIR": str(data),
                  "VORELA_ENV_FILE": str(data / ".env")},
         ))
         stack.callback(server.terminate)
@@ -59,6 +63,101 @@ class StudioControls(unittest.TestCase):
         self.page.set_default_timeout(5000)
         self.page.goto(self.url)
         expect(self.page.locator("#bgmCount")).to_contain_text("首")
+
+    def other_desk(self):
+        page = self.browser.new_page()
+        self.addCleanup(page.close)
+        page.goto(self.url)
+        expect(page.locator("#start")).to_be_enabled()
+        return page
+
+    def local_api(self, path, method="GET", data=None):
+        root, token = self.url.split("#")
+        response = self.page.request.fetch(root + "api/" + path, method=method, data=data,
+                                           headers={"Authorization": "Bearer " + token})
+        self.assertTrue(response.ok, f"{method} {path} returned {response.status}")
+        return response.json()
+
+    def configure(self, **changes):
+        original = self.local_api("config")["settings"]
+        self.addCleanup(self.local_api, "config", "PATCH", {k: original[k] for k in changes})
+        self.local_api("config", "PATCH", changes)
+
+    def test_youtube_source_and_keys_reach_another_desk_through_polling(self):
+        self.configure(live_platform="other", youtube_video="")
+        self.local_api("key/youtube", "PUT", {"value": ""})
+        self.addCleanup(self.local_api, "key/youtube", "PUT", {"value": ""})
+        editor = self.other_desk()
+        editor.get_by_role("button", name="设置", exact=True).click()
+        chip = self.page.locator("#deskAudienceState")
+        video = editor.locator("[name=youtube_video]")
+        key = editor.locator("#key-youtube")
+
+        def save_source(expected):
+            with editor.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "PATCH"):
+                editor.locator("#save").click()
+            expect(editor.locator("#save")).not_to_have_attribute("aria-busy", "true")
+            expect(chip).to_have_text("YouTube 弹幕 · " + expected)
+            expect(chip).not_to_have_class(re.compile(r"\bis-live\b"))
+
+        editor.locator("#livePlatform").select_option("youtube")
+        save_source("未设视频")
+        video.fill("dQw4w9WgXcQ")
+        save_source("未设密钥")
+        for _ in range(2):
+            key.fill(secrets.token_urlsafe())
+            key.press("Enter")
+            expect(chip).to_have_text("YouTube 弹幕 · 等待接入")
+            key.locator("..").get_by_role("button", name="移除").click()
+            editor.locator("#yes").click()
+            expect(chip).to_have_text("YouTube 弹幕 · 未设密钥")
+        video.fill("")
+        save_source("未设视频")
+        video.fill("dQw4w9WgXcQ")
+        save_source("未设密钥")
+
+    def test_confirmation_uses_saved_terms_while_another_desk_edits_audio(self):
+        self.configure(max_minutes=7, estimate_cny_per_minute=2.5, song_volume=37,
+                       avatar_id="local-browser-test", live_platform="other")
+        self.local_api("key/vidu", "PUT", {"value": secrets.token_urlsafe()})
+        self.addCleanup(self.local_api, "key/vidu", "PUT", {"value": ""})
+        editor = self.other_desk()
+        editor.get_by_role("button", name="设置", exact=True).click()
+        page = self.page
+        page.locator("#start").click()
+        expect(page.locator("#confirmDesc")).to_contain_text("7 分钟，估算单价 ¥2.5/分钟，估算费用约 ¥17.50")
+
+        editor.locator("[name=max_minutes]").fill("9")
+        editor.locator("[name=estimate_cny_per_minute]").fill("3")
+        # Clearing the avatar also keeps this fixture entirely local if the guard regresses.
+        editor.locator("[name=avatar_id]").fill("")
+        held = []
+        editor.route("**/api/config", lambda r: held.append(r) if r.request.method == "GET" else r.continue_())
+        with editor.expect_request(lambda r: r.url.endswith("/api/config") and r.method == "GET"):
+            editor.locator("#save").click()
+        field = editor.locator("[name=song_volume]")
+        field.fill("047")
+        held.pop().continue_()
+        expect(editor.locator("#save")).not_to_have_attribute("aria-busy", "true")
+        expect(field).to_be_focused()
+        expect(field).to_have_value("047")
+        self.assertEqual(self.local_api("config")["settings"]["song_volume"], 37)
+        with page.expect_response("**/api/start") as rejected:
+            page.locator("#yes").click()
+        self.assertEqual(rejected.value.status, 400)
+        self.assertEqual(rejected.value.request.post_data_json["confirmed_terms"],
+                         {"max_minutes": 7, "estimate_cny_per_minute": 2.5})
+        expect(page.locator("#notice")).to_contain_text("连线时限或估算单价已更改")
+        self.assertFalse((self.settings_file.parent / "open-session.json").exists())
+        self.local_api("config", "PATCH", {"avatar_id": "local-browser-test"})
+        page.locator("#start").click()
+        expect(page.locator("#confirmDesc")).to_contain_text("9 分钟，估算单价 ¥3/分钟，估算费用约 ¥27.00")
+        page.locator("#no").click()
+        with editor.expect_response("**/api/audio-live") as committed:
+            field.press("Tab")
+        self.assertTrue(committed.value.ok)
+        self.assertEqual(self.local_api("config")["settings"]["song_volume"], 47)
+        self.assertEqual(json.loads(self.settings_file.read_text())["song_volume"], 47)
 
     def test_play_selected_bgm_after_next_and_filter(self):
         page = self.page

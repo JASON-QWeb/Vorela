@@ -92,7 +92,13 @@
             <section class="bento-cell cell-session" aria-labelledby="h-session">
               <div class="cell-top">
                 <h2 id="h-session">会话</h2>
-                <span class="clock-pill mono" id="clock">00:00:00</span>
+                <div class="desk-chips">
+                  <span class="clock-pill mono" id="limitClock" hidden>
+                    <span id="limitWarning" role="status"></span>
+                    <span id="limitTime" role="timer"></span>
+                  </span>
+                  <span class="clock-pill mono" id="clock">00:00:00</span>
+                </div>
               </div>
 
               <dl class="facts">
@@ -112,6 +118,10 @@
                   <dt>首段音频等待时间</dt>
                   <dd id="latency">—</dd>
                 </div>
+                <div id="estimateRow" hidden>
+                  <dt>本场估算费用</dt>
+                  <dd id="estimatedSpend"></dd>
+                </div>
                 <div>
                   <dt>云端结算</dt>
                   <dd id="bill">—</dd>
@@ -120,6 +130,7 @@
               <div class="desk-chips readiness">
                 <span class="status-chip" id="deskVoiceState" hidden></span>
                 <span class="status-chip" id="deskModelState" hidden></span>
+                <span class="status-chip" id="deskAudienceState" hidden></span>
               </div>
 
               <div class="panel-extra callout-warn" id="recovery" hidden>

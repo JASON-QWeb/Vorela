@@ -3,6 +3,7 @@ use crate::state::{Inner, StageSong};
 use std::time::Duration;
 
 mod model_services;
+mod session_status;
 
 struct TestApi {
     base: String,

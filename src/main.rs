@@ -255,7 +255,7 @@ mod tests {
                 session::save_report(
                     &core,
                     "unconfirmed-session",
-                    &serde_json::json!({"live":{"status":"ended"}}),
+                    &serde_json::from_str(r#"{"live":{"status":"ended"}}"#).unwrap(),
                 )
                 .unwrap();
             }
@@ -270,10 +270,10 @@ mod tests {
             close.send(()).is_err(),
             "shutdown must join the aborted close task"
         );
-        let confirmed = serde_json::json!({"live":{"status":"ended"}});
+        let confirmed = serde_json::from_str(r#"{"live":{"status":"ended"}}"#).unwrap();
         drop(directory);
         let _new_directory = lock_directory(dir.path()).await.unwrap();
-        reply.send(confirmed).unwrap();
+        assert!(reply.send(confirmed).is_ok());
         assert!(recovery.await.unwrap().is_err());
         assert!(!dir.path().join("sessions.jsonl").exists());
         assert!(run.stop.is_cancelled());
@@ -373,7 +373,8 @@ mod tests {
         let app = Inner::new(dir.path().into()).unwrap();
         let journal = dir.path().join("open-session.json");
         let new = serde_json::json!({"started":123,"id":"new"});
-        let confirmed = serde_json::json!({"live":{"status":"ended","billed_seconds":11}});
+        let confirmed =
+            serde_json::from_str(r#"{"live":{"status":"ended","billed_seconds":11}}"#).unwrap();
         config::write_json(&journal, &new).unwrap();
         assert!(session::save_report(&app, "old", &confirmed).is_err());
         assert_eq!(

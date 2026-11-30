@@ -43,6 +43,7 @@ const COMBO_IDLE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, PartialEq)]
 struct Target {
+    generation: u64,
     room: String,
     port: u16,
     /// douyinLive to start; empty means Vorela connects by itself.
@@ -53,16 +54,24 @@ struct Target {
 impl Target {
     /// The room to follow; None unless Douyin is the chosen platform.
     fn of(app: &App) -> Option<Self> {
-        let c = app.config();
+        let (c, generation, _) = app.config_with_collector_generations();
         if c.live_platform != "douyin" {
             return None;
         }
         Some(Self {
+            generation,
             room: room_id(&c.douyin_room)?,
             port: c.douyin_port,
             program: c.douyin_program.trim().to_owned(),
             cookie: config::key("douyin").ok().flatten(),
         })
+    }
+
+    fn status(&self, app: &App, text: impl Into<String>) {
+        let mut view = lock(&app.view);
+        if view.douyin_generation == self.generation {
+            view.douyin = text.into();
+        }
     }
 }
 
@@ -75,10 +84,6 @@ pub fn room_id(input: &str) -> Option<String> {
         None => s,
     };
     params::live_id(s.split(['/', '?', '#']).next()?).map(str::to_owned)
-}
-
-fn status(app: &App, text: impl Into<String>) {
-    lock(&app.view).douyin = text.into();
 }
 
 enum Outcome {
@@ -108,14 +113,17 @@ pub async fn run(app: App) {
                 .is_none_or(|new| t.port != new.port || t.program != new.program)
         }) && let Err(error) = wait_with_combos(&app, &mut combos, stop(&mut service)).await
         {
-            status(&app, format!("{error:#}"));
+            if let Some(target) = &target {
+                target.status(&app, format!("{error:#}"));
+            } else {
+                app.event("抖音弹幕", format!("{error:#}"));
+            }
             if pause(&app, &mut combos, target.as_ref(), Duration::from_secs(3)).await {
                 break;
             }
             continue;
         }
         let Some(target) = target else {
-            status(&app, "");
             backoff = 0;
             if pause(&app, &mut combos, None, Duration::from_secs(3600)).await {
                 break;
@@ -148,21 +156,21 @@ pub async fn run(app: App) {
             }
             Outcome::Failed(msg) => {
                 backoff = (backoff + 3).min(30);
-                status(&app, format!("{msg}。{backoff} 秒后重试"));
+                target.status(&app, format!("{msg}。{backoff} 秒后重试"));
                 backoff
             }
             Outcome::Lost(msg) => {
                 backoff = 0;
-                status(&app, format!("{msg}。3 秒后重连"));
+                target.status(&app, format!("{msg}。3 秒后重连"));
                 3
             }
             Outcome::Rejected(msg) => {
-                status(&app, format!("{msg}。请检查直播间号"));
+                target.status(&app, format!("{msg}。请检查直播间号"));
                 60
             }
             Outcome::Offline(msg) => {
                 backoff = 0;
-                status(&app, msg);
+                target.status(&app, msg);
                 30
             }
         };
@@ -193,6 +201,10 @@ async fn target_change(app: &App, current: Option<&Target>) -> Outcome {
             return Outcome::Quit;
         }
         if Target::of(app).as_ref() != current {
+            // A cookie edited directly in .env has no settings-save notification.
+            if let Some(old) = current {
+                old.status(app, "");
+            }
             return Outcome::Changed;
         }
         tokio::select! {
@@ -244,7 +256,7 @@ async fn start(app: &App, t: &Target, service: &mut Option<(Target, ProcessGroup
             .truncate(true)
             .write(true)
             .open(app.dir.join("douyin.log"))?;
-        status(app, "正在启动 douyinLive");
+        t.status(app, "正在启动 douyinLive");
         // douyinLive reads config.yaml from its own folder; the port flag overrides it.
         let mut command = tokio::process::Command::new(&program);
         command
@@ -274,7 +286,7 @@ async fn start(app: &App, t: &Target, service: &mut Option<(Target, ProcessGroup
 
 async fn listen(app: &App, t: &Target, combos: &mut Combos) -> Outcome {
     let url = format!("ws://127.0.0.1:{}/ws/{}", t.port, t.room);
-    status(app, format!("正在连接直播间 {}", t.room));
+    t.status(app, format!("正在连接直播间 {}", t.room));
     let change = target_change(app, Some(t));
     tokio::pin!(change);
     let connect = tokio::time::timeout(Duration::from_secs(10), connect_async(&url));
@@ -287,7 +299,7 @@ async fn listen(app: &App, t: &Target, combos: &mut Combos) -> Outcome {
         Ok(Err(e)) => return Outcome::Failed(format!("连不上 douyinLive：{e}")),
         Err(_) => return Outcome::Failed("连接 douyinLive 超时".into()),
     };
-    status(
+    t.status(
         app,
         format!("已连上 douyinLive，等待直播间 {} 的状态", t.room),
     );
@@ -304,7 +316,7 @@ async fn listen(app: &App, t: &Target, combos: &mut Combos) -> Outcome {
                             if not_found {
                                 break Outcome::Rejected(text);
                             }
-                            status(app, text);
+                            t.status(app, text);
                         }
                         Some(e) => handle(app, combos, e),
                         None => (),

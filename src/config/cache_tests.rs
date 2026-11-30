@@ -49,7 +49,11 @@ fn keys_and_song_titles_follow_the_selected_files_and_environment() -> Result<()
         // Exercise the public APIs with isolated process variables, including in parallel test runs.
         let dir = tempfile::tempdir()?;
         let mut child = std::process::Command::new(env::current_exe()?);
-        for &var in key_env_vars("vidu").iter().chain(key_env_vars("douyin")) {
+        for &var in key_env_vars("vidu")
+            .iter()
+            .chain(key_env_vars("douyin"))
+            .chain(key_env_vars("youtube"))
+        {
             child.env_remove(var);
         }
         let status = child
@@ -132,6 +136,33 @@ async fn check_api_notifications(dir: &Path) -> Result<()> {
         assert!(*changes.borrow() > before);
     }
     assert_eq!(key("douyin")?.as_deref(), Some("local-cookie"));
+    let mut cfg = app.config();
+    cfg.live_platform = "youtube".into();
+    cfg.youtube_video = "dQw4w9WgXcQ".into();
+    app.set_config(cfg);
+    let mut generation = 0;
+    for value in ["test-key", ""] {
+        app.http
+            .put(format!("{base}/key/youtube"))
+            .bearer_auth(&app.tokens.admin)
+            .json(&json!({"value":value}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let status: serde_json::Value = app
+            .http
+            .get(format!("{base}/status"))
+            .bearer_auth(&app.tokens.admin)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(status["youtube_key_configured"], !value.is_empty());
+        let next = status["youtube_generation"].as_u64().unwrap();
+        assert!(next > generation);
+        generation = next;
+    }
     server.abort();
     Ok(())
 }
