@@ -2,6 +2,7 @@ use crate::{
     audio,
     config::{Settings, now},
     dialogue,
+    media::{Media, Part},
     prompts::{Answer, Scene, Snapshot},
     replies::{self, Chat, Decision, Event},
     session::Run,
@@ -17,10 +18,13 @@ use std::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
+pub mod queue;
+
 pub enum Job {
     Speak(String),
     Reply(Chat),
     AutoReply { event: Event, label: String },
+    DanceThanks(crate::dance::gifts::ThankLine),
     Media(Bytes, String),
     Track(uuid::Uuid),
 }
@@ -49,25 +53,49 @@ pub fn enqueue_in(app: &App, run: &Run, job: Job, priority: bool) -> Result<()> 
             "系统音色用于本机试听。实播请选择 MLX、授权语音服务或录音"
         );
     }
-    let queue = if priority { &run.gifts } else { &run.jobs };
-    let permit = queue.try_reserve().context("播出队列已满或已关闭")?;
-    let epoch = *run.epoch.borrow();
-    {
-        lock(&app.view).pending += 1;
-    }
-    permit.send(Offer {
-        epoch,
-        at: now(),
-        job,
-    });
+    run.offers.push(app, run, job, priority, None)
+}
+pub fn enqueue_decoded(app: &App, run: &Arc<Run>, expected_epoch: u64, pcm: Bytes) -> Result<()> {
+    let _media = Media::lock(app);
+    ensure!(
+        Arc::ptr_eq(run, &app.active()?),
+        "会话或播出队列已经切换，请重新选择音频"
+    );
+    run.offers.push(
+        app,
+        run,
+        Job::Media(pcm, String::new()),
+        false,
+        Some(expected_epoch),
+    )
+}
+pub fn interrupt(app: &App) -> Result<()> {
+    let mut media = Media::lock(app);
+    let run = app.active()?;
+    reset_stream(app, &run, &mut media);
+    crate::dance::gifts::discard(app, &run, true);
     Ok(())
 }
-pub fn interrupt(app: &App, run: &Run) {
-    run.epoch.send_modify(|g| *g = g.wrapping_add(1));
-    let mut v = lock(&app.view);
-    v.subtitle.clear();
-    v.subtitle_until = 0;
-    v.metrics.interrupts += 1;
+pub fn reset_stream(app: &App, run: &Run, media: &mut Media<'_>) {
+    run.offers.invalidate(app, run);
+    crate::dance::gifts::retire_started(app, run);
+    media.clear_song();
+    {
+        let mut gifts = lock(&run.song_gifts);
+        run.singing.store(false, Ordering::SeqCst);
+        gifts.clear();
+    }
+    let was_singing = {
+        let mut v = lock(&app.view);
+        v.subtitle.clear();
+        v.subtitle_until = 0;
+        v.current_song.clear();
+        v.metrics.interrupts += 1;
+        std::mem::take(&mut v.singing)
+    };
+    if was_singing {
+        media.changed(&[Part::Bgm]);
+    }
 }
 async fn send(run: &Run, epoch: u64, cmd: Command) -> Result<()> {
     ensure!(epoch == *run.epoch.borrow(), "播出内容已取消");
@@ -124,6 +152,12 @@ fn singing_cue_delay_ms(pcm: &[u8], use_stage_audio: bool, sync_offset_ms: u64) 
     base_ms.saturating_add(leading_silence_ms(pcm))
 }
 
+enum PcmKind<'a> {
+    Speech,
+    Song(Option<DelayedCue<'a>>),
+    Thanks(uuid::Uuid, Option<tokio::sync::oneshot::Sender<()>>),
+}
+
 async fn stream_pcm_cued(
     app: &App,
     run: &Run,
@@ -131,7 +165,7 @@ async fn stream_pcm_cued(
     at: &mut Option<u64>,
     pcm: Bytes,
     text: String,
-    mut cue: Option<DelayedCue<'_>>,
+    mut kind: PcmKind<'_>,
 ) -> Result<bool> {
     send(run, epoch, Command::Line(text, (pcm.len() / 48) as u64)).await?;
     let mut deadline = Instant::now();
@@ -139,12 +173,25 @@ async fn stream_pcm_cued(
     for (frame_idx, start) in (0..pcm.len()).step_by(audio::FRAME).enumerate() {
         tokio::time::sleep_until(deadline).await;
         let end = (start + audio::FRAME).min(pcm.len());
-        send(run, epoch, Command::Audio(pcm.slice(start..end))).await?;
+        let bytes = pcm.slice(start..end);
+        let frame = match &mut kind {
+            PcmKind::Thanks(id, receipt) => Command::GiftAudio {
+                id: *id,
+                bytes,
+                last: if end == pcm.len() {
+                    receipt.take()
+                } else {
+                    None
+                },
+            },
+            _ => Command::Audio(bytes),
+        };
+        send(run, epoch, frame).await?;
         if let Some(queued) = at.take() {
             lock(&app.view).metrics.last_first_audio_ms = Some(now().saturating_sub(queued));
         }
-        if let Some(pending) = cue.as_ref()
-            && (frame_idx as u64) * 20 >= pending.delay_ms
+        if let PcmKind::Song(cue) = &mut kind
+            && let Some(pending) = cue.take_if(|cue| (frame_idx as u64) * 20 >= cue.delay_ms)
         {
             send(
                 run,
@@ -154,7 +201,6 @@ async fn stream_pcm_cued(
             .await?;
             app.event(pending.label, pending.action.to_owned());
             cue_sent = true;
-            cue = None;
         }
         // Avoid a burst of overdue frames after the OS wakes or the socket is congested.
         deadline = std::cmp::max(deadline + Duration::from_millis(20), Instant::now());
@@ -171,7 +217,7 @@ async fn stream_pcm(
     pcm: Bytes,
     text: String,
 ) -> Result<()> {
-    stream_pcm_cued(app, run, epoch, at, pcm, text, None).await?;
+    stream_pcm_cued(app, run, epoch, at, pcm, text, PcmKind::Speech).await?;
     Ok(())
 }
 struct ReplyPlayback<'a> {
@@ -380,8 +426,62 @@ async fn preview_generated(
 }
 
 mod song;
-use song::{clear_stage_song, notify_bgm_state, play_track};
-async fn play(app: &App, run: &Run, o: Offer) -> Result<bool> {
+use song::{clear_stage_song, play_track};
+pub(crate) async fn stream_thanks_pcm(
+    app: &App,
+    run: &Run,
+    epoch: u64,
+    at: &mut Option<u64>,
+    pcm: Bytes,
+    line: &crate::dance::gifts::ThankLine,
+) -> Result<()> {
+    ensure!(!pcm.is_empty(), "音频为空或超过 128 MiB");
+    let (ack, delivered) = tokio::sync::oneshot::channel();
+    stream_pcm_cued(
+        app,
+        run,
+        epoch,
+        at,
+        pcm,
+        line.text.clone(),
+        PcmKind::Thanks(line.id, Some(ack)),
+    )
+    .await?;
+    delivered.await.context("信令已断开")
+}
+async fn play_thanks(
+    app: &App,
+    run: &Run,
+    epoch: u64,
+    at: &mut Option<u64>,
+    line: crate::dance::gifts::ThankLine,
+) -> Result<bool> {
+    use crate::dance::gifts;
+    if !gifts::current(run, line.id) || lock(&app.view).phase != "live" {
+        return Ok(false);
+    }
+    let cfg = app.config();
+    let result = async {
+        let pcm = audio::synth(&app.http, &cfg, &line.text).await?;
+        stream_thanks_pcm(app, run, epoch, at, pcm, &line).await
+    }
+    .await;
+    let Err(error) = result else { return Ok(true) };
+    let _media = Media::lock(app);
+    if *run.epoch.borrow() == epoch
+        && !run.stop.is_cancelled()
+        && lock(&app.view).phase == "live"
+        && gifts::complete(run, line.id).is_some()
+    {
+        app.event(
+            "舞后谢礼",
+            format!("本条答谢失败（{}份礼物）：{error}", line.count),
+        );
+    }
+    Ok(false)
+}
+
+async fn play(app: &App, run: &Arc<Run>, o: Offer) -> Result<bool> {
     let mut first = Some(o.at);
     let mut spoken = true;
     match o.job {
@@ -393,9 +493,13 @@ async fn play(app: &App, run: &Run, o: Offer) -> Result<bool> {
         Job::AutoReply { event, label } => {
             spoken = auto_reply(app, run, o.epoch, &mut first, event, &label).await?
         }
+        Job::DanceThanks(line) => {
+            spoken = play_thanks(app, run, o.epoch, &mut first, line).await?;
+        }
         Job::Track(id) => play_track(app, run, o.epoch, &mut first, id).await?,
         Job::Media(pcm, s) => {
             {
+                let mut media = Media::lock(app);
                 let mut v = lock(&app.view);
                 v.singing = true;
                 v.current_song = if s.is_empty() {
@@ -403,8 +507,9 @@ async fn play(app: &App, run: &Run, o: Offer) -> Result<bool> {
                 } else {
                     s.clone()
                 };
+                drop(v);
+                media.changed(&[Part::Bgm]);
             }
-            notify_bgm_state(app);
             stream_pcm(app, run, o.epoch, &mut first, pcm, s).await?;
         }
     }
@@ -413,49 +518,71 @@ async fn play(app: &App, run: &Run, o: Offer) -> Result<bool> {
     }
     Ok(spoken)
 }
-async fn next_offer(
-    run: &Run,
-    gifts: &mut mpsc::Receiver<Offer>,
-    rx: &mut mpsc::Receiver<Offer>,
-    gift_streak: &mut u8,
-) -> Option<Offer> {
-    if *gift_streak >= 3 && !rx.is_empty() {
-        *gift_streak = 0;
-        rx.try_recv().ok()
-    } else {
+// Keep the same future (including its PCM cursor) across a dance. Subscribe before
+// reading the screen so a transition cannot be missed between the check and await.
+async fn outside_dance<T>(app: &App, work: impl Future<Output = T>) -> T {
+    tokio::pin!(work);
+    loop {
+        let change = app.dance_changed.notified();
+        // Each poll (including the first call into TTS) is admitted on the same
+        // gate as dance::play. A pending future retains its cursor, never the gate.
+        let mut acquire = Box::pin(app.on_air.read());
+        let admitted = std::future::poll_fn(|cx| {
+            let permit = std::task::ready!(acquire.as_mut().poll(cx));
+            if app.is_dancing() {
+                return std::task::Poll::Ready(None);
+            }
+            let result = work.as_mut().poll(cx);
+            drop(permit);
+            acquire.set(app.on_air.read());
+            result.map(Some)
+        });
         tokio::select! {
             biased;
-            _ = run.stop.cancelled() => None,
-            offer = gifts.recv() => {
-                *gift_streak = gift_streak.saturating_add(1);
-                offer
-            }
-            offer = rx.recv() => {
-                *gift_streak = 0;
-                offer
-            }
+            _ = change => (),
+            result = admitted, if !app.is_dancing() => if let Some(result) = result { return result; },
         }
     }
 }
-pub async fn worker(
-    app: App,
-    run: Arc<Run>,
-    mut rx: mpsc::Receiver<Offer>,
-    mut gifts: mpsc::Receiver<Offer>,
-) {
-    let mut gift_streak = 0u8;
-    while let Some(o) = next_offer(&run, &mut gifts, &mut rx, &mut gift_streak).await {
+async fn next_offer(app: &App, run: &Run, gift_streak: &mut u8) -> Option<Offer> {
+    let next = async {
+        if *gift_streak >= 3
+            && let Some(offer) = run.offers.pop(app, false)
         {
-            let mut v = lock(&app.view);
-            v.pending = v.pending.saturating_sub(1);
+            *gift_streak = 0;
+            return Some(offer);
         }
+        let (offer, priority) = tokio::select! {
+            biased;
+            offer = crate::dance::gifts::offer(app, run) => (offer, true),
+            queued = run.offers.next(app) => queued,
+        };
+        *gift_streak = if priority {
+            gift_streak.saturating_add(1)
+        } else {
+            0
+        };
+        Some(offer)
+    };
+    tokio::select! {
+        biased;
+        _ = run.stop.cancelled() => None,
+        offer = outside_dance(app, next) => offer,
+    }
+}
+pub async fn worker(app: App, run: Arc<Run>) {
+    let mut gift_streak = 0u8;
+    while let Some(o) = next_offer(&app, &run, &mut gift_streak).await {
         let mut changes = run.epoch.subscribe();
         if *changes.borrow_and_update() != o.epoch {
             continue;
         }
         run.busy.store(true, Ordering::SeqCst);
-        lock(&app.view).voice_busy = true;
-        notify_bgm_state(&app);
+        {
+            let mut media = Media::lock(&app);
+            lock(&app.view).voice_busy = true;
+            media.changed(&[Part::Bgm]);
+        }
         let mut interrupted = false;
         let mut stopped = false;
         let mut skipped = false;
@@ -467,7 +594,7 @@ pub async fn worker(
             _ = changes.changed() => {
                 interrupted = true;
             }
-            result = play(&app, &run, o) => {
+            result = outside_dance(&app, play(&app, &run, o)) => {
                 match result {
                     Ok(false) => skipped = true,
                     Ok(true) => (),
@@ -484,12 +611,14 @@ pub async fn worker(
             }
         }
         {
+            let mut media = Media::lock(&app);
             let mut v = lock(&app.view);
             v.voice_busy = false;
             v.singing = false;
             v.current_song.clear();
+            drop(v);
+            media.changed(&[Part::Bgm]);
         }
-        notify_bgm_state(&app);
         if !skipped {
             run.last_activity_ms.store(now(), Ordering::Relaxed);
             crate::choreo::hold(&app, &run);
@@ -515,6 +644,7 @@ pub async fn worker(
         }
         run.busy.store(false, Ordering::SeqCst);
     }
+    crate::dance::gifts::discard(&app, &run, false);
 }
 
 #[cfg(test)]

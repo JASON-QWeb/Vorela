@@ -3,6 +3,7 @@ use crate::{
     config::{Settings, key, now},
     director,
     replies::{Chat, Event},
+    session::PendingGift,
     speech::{self, Job},
     state::{App, lock},
 };
@@ -113,7 +114,7 @@ fn format_gift_desc(gift_name: &str, count: u32, is_english: bool) -> String {
     }
 }
 
-fn format_spoken_gift_desc(gift_name: &str, count: u32, is_english: bool) -> String {
+fn format_spoken_gift_desc(gift_name: &str, count: u64, is_english: bool) -> String {
     if count > 1 {
         if is_english {
             format!("{count} {gift_name}")
@@ -125,7 +126,21 @@ fn format_spoken_gift_desc(gift_name: &str, count: u32, is_english: bool) -> Str
     }
 }
 
+pub fn read_gift(english: bool, viewer: Option<&str>, gift: &str, count: u64) -> String {
+    let spoken_gift_desc = format_spoken_gift_desc(gift, count, english);
+    match viewer {
+        Some(name) if english => format!("Thank you {name} for {spoken_gift_desc}!"),
+        Some(name) => format!("谢谢{name}送的{spoken_gift_desc}"),
+        None if english => format!("Thank you for {spoken_gift_desc}!"),
+        None => format!("谢谢老板送的{spoken_gift_desc}"),
+    }
+}
+
 pub fn receive(app: &App, input: Incoming, source: &str) -> Result<bool> {
+    ensure!(
+        input.viewer_id.as_ref().is_none_or(|id| id.len() <= 250),
+        "观众标识不能超过 250 字节"
+    );
     let author = input.author.trim();
     let text = input.text.trim();
     ensure!(
@@ -178,7 +193,7 @@ pub fn receive(app: &App, input: Incoming, source: &str) -> Result<bool> {
 
     match kind {
         EventKind::Join => receive_join(app, &cfg, plat, author, live),
-        EventKind::Gift => receive_gift(app, &cfg, plat, &input, live),
+        EventKind::Gift => receive_gift(app, &cfg, plat, &input),
         EventKind::Chat => receive_chat(app, &cfg, plat, &input, source, live)?,
     }
     Ok(true)
@@ -193,7 +208,9 @@ fn receive_join(app: &App, cfg: &Settings, plat: &str, author: &str, live: bool)
         return;
     }
     app.event(format!("{plat}·进房"), author.to_owned());
+    let _admission = crate::media::Media::lock(app);
     if live
+        && !app.is_dancing()
         && cfg.welcome_joins
         && cfg.tts_mode != "system"
         && let Ok(run) = app.active()
@@ -207,6 +224,7 @@ fn receive_join(app: &App, cfg: &Settings, plat: &str, author: &str, live: bool)
         if !run.singing.load(Ordering::Relaxed)
             && !run.busy.load(Ordering::Relaxed)
             && pending == 0
+            && lock(&run.dance_gifts).pending() == 0
             && current.saturating_sub(last_join) >= join_cd
             && current.saturating_sub(last_act) >= act_gap
             && run
@@ -228,31 +246,47 @@ fn receive_join(app: &App, cfg: &Settings, plat: &str, author: &str, live: bool)
     }
 }
 
-fn receive_gift(app: &App, cfg: &Settings, plat: &str, input: &Incoming, live: bool) {
+fn receive_gift(app: &App, cfg: &Settings, plat: &str, input: &Incoming) {
     let author = input.author.trim();
     let text = input.text.trim();
     let gift_count = input.gift_count.unwrap_or(1).max(1);
     let gname = input.gift_name().unwrap_or(text);
     let gift_desc = format_gift_desc(gname, gift_count, cfg.is_english());
-    let spoken_gift_desc = format_spoken_gift_desc(gname, gift_count, cfg.is_english());
+    let spoken_gift_desc = format_spoken_gift_desc(gname, u64::from(gift_count), cfg.is_english());
     let detail = if !text.is_empty() && text != gname {
         format!("{author} · {gift_desc} · {text}")
     } else {
         format!("{author} · {gift_desc}")
     };
     app.event(format!("{plat}·礼物"), detail);
-    if live {
+    let _admission = crate::media::Media::lock(app);
+    let phase = lock(&app.view).phase.clone();
+    if matches!(phase.as_str(), "live" | "reconnecting") || app.is_dancing() {
         let safe_author = sanitize_author(author, cfg.is_english());
-        if let Ok(run) = app.active() {
-            if director::try_buffer_song_gift(
-                &run,
-                safe_author.clone(),
-                gname.to_owned(),
-                gift_count,
-            ) {
+        let active = lock(&app.run).clone();
+        if let Some(run) = active
+            && !run.stop.is_cancelled()
+        {
+            let gift = PendingGift {
+                author: safe_author.clone(),
+                gift_name: gname.to_owned(),
+                count: u64::from(gift_count),
+            };
+            if phase == "live" && director::try_buffer_song_gift(&run, &gift) {
                 app.event(
                     "礼物暂存",
                     format!("正在唱歌，{gift_desc} 已暂存至唱完后统一答谢"),
+                );
+                return;
+            }
+            if crate::dance::buffer_gift(app, &run, plat, input, gift) {
+                app.event(
+                    "礼物暂存",
+                    if app.is_dancing() {
+                        format!("正在播放舞蹈，{gift_desc} 已暂存至舞蹈结束后统一答谢")
+                    } else {
+                        format!("正在恢复连线，{gift_desc} 已暂存待谢")
+                    },
                 );
                 return;
             }
@@ -273,16 +307,12 @@ fn receive_gift(app: &App, cfg: &Settings, plat: &str, input: &Incoming, live: b
                     None
                 }
             } else if cfg.audience_mode == "read" {
-                let line = match safe_author {
-                    Some(name) if cfg.is_english() => {
-                        format!("Thank you {name} for {spoken_gift_desc}!")
-                    }
-                    Some(name) => format!("谢谢{name}送的{spoken_gift_desc}"),
-                    None if cfg.is_english() => {
-                        format!("Thank you for {spoken_gift_desc}!")
-                    }
-                    None => format!("谢谢老板送的{spoken_gift_desc}"),
-                };
+                let line = read_gift(
+                    cfg.is_english(),
+                    safe_author.as_deref(),
+                    gname,
+                    u64::from(gift_count),
+                );
                 Some(Job::Speak(line))
             } else {
                 None
@@ -604,49 +634,21 @@ mod tests {
 
     #[test]
     fn buffers_gifts_while_singing_and_does_not_interrupt_with_joins() {
-        use crate::session::Run;
-        use std::sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, AtomicU64, AtomicUsize},
-        };
-        use tokio::sync::{mpsc, watch};
-
         let dir = tempfile::tempdir().unwrap();
         let app = Inner::new(dir.path().to_path_buf()).unwrap();
-        let (wire, _wrx) = mpsc::channel(8);
-        let (jobs, mut jrx) = mpsc::channel(8);
-        let (gifts, mut grx) = mpsc::channel(8);
-        let (epoch, _) = watch::channel(0);
-        let (choreo, _) = watch::channel(false);
-        let run = Arc::new(Run {
-            stop: CancellationToken::new(),
-            epoch,
-            wire,
-            jobs,
-            gifts,
-            choreo,
-            next_action: AtomicU64::new(0),
-            history: Default::default(),
-            variants: Default::default(),
-            singing: AtomicBool::new(true),
-            busy: AtomicBool::new(true),
-            last_activity_ms: AtomicU64::new(0),
-            last_song_end_ms: AtomicU64::new(0),
-            last_ambient_ms: AtomicU64::new(0),
-            last_join_welcome_ms: AtomicU64::new(0),
-            song_gifts: Mutex::new(Vec::new()),
-            next_track_index: AtomicUsize::new(0),
-        });
+        let (run, _rx) = crate::session::Run::new();
+        run.singing.store(true, Ordering::SeqCst);
+        run.busy.store(true, Ordering::SeqCst);
         *lock(&app.run) = Some(run.clone());
         app.phase("live", "ready");
 
         // While singing: join does not enqueue, gifts go to song_gifts buffer
         join(&app, "j-sing", "小美");
-        assert!(jrx.try_recv().is_err());
+        assert!(run.offers.pop(&app, false).is_none());
 
         send_song_gifts(&app);
         // Not sent to live gift speech queue yet!
-        assert!(grx.try_recv().is_err());
+        assert!(run.offers.pop(&app, true).is_none());
         let buffered = lock(&run.song_gifts).clone();
         assert_eq!(buffered.len(), 2);
         assert_eq!(buffered[0].author.as_deref(), Some("小明"));
@@ -658,13 +660,13 @@ mod tests {
         run.singing.store(false, Ordering::SeqCst);
         run.busy.store(false, Ordering::SeqCst);
         join(&app, "j-en-idle", "Kevin");
-        assert!(jrx.try_recv().is_err());
+        assert!(run.offers.pop(&app, false).is_none());
 
         join(&app, "j-zh-idle", "阿花");
-        assert!(jrx.try_recv().is_ok());
+        assert!(run.offers.pop(&app, false).is_some());
 
         // Second join immediately after is skipped by cooldown
         join(&app, "j-zh-cd", "阿强");
-        assert!(jrx.try_recv().is_err());
+        assert!(run.offers.pop(&app, false).is_none());
     }
 }

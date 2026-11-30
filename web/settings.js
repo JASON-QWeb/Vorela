@@ -1,3 +1,4 @@
+import { liveAudioSaver } from "./live-audio.js";
 import { t, tr } from "./i18n.js";
 
 export const el = (id) => document.getElementById(id);
@@ -19,17 +20,17 @@ export async function request(path, options = {}) {
   headers.set("Authorization", "Bearer " + token);
   const response = await fetch(path, { ...options, headers, cache: "no-store" });
   if (!response.ok) {
-    if (response.status === 401) throw new Error(t("请从 Vorela 应用打开控制台"));
     const body = await response.json().catch(() => ({}));
     // raw keeps the backend's Chinese text for code that matches on it.
-    const error = new Error(body.error ? tr(body.error) : t("请求失败（HTTP {0}）", response.status));
+    const error = new Error(response.status === 401 ? t("请从 Vorela 应用打开控制台") : body.error ? tr(body.error) : t("请求失败（HTTP {0}）", response.status));
+    error.status = response.status;
     error.raw = body.error || "";
     throw error;
   }
   return response;
 }
-export async function api(path, payload, method) {
-  const opts = { method: method || (payload === undefined ? "GET" : "POST") };
+export async function api(path, payload, method, signal) {
+  const opts = { signal, method: method || (payload === undefined ? "GET" : "POST") };
   if (payload !== undefined) {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(payload);
@@ -88,6 +89,22 @@ export function confirmAction(title, desc, verb) {
   });
 }
 export let configuration;
+const liveAudio = liveAudioSaver({
+  write: patch => api("/api/audio-live", patch, "POST", AbortSignal.timeout(8000)),
+  syncForm(patch) {
+    if (configuration) Object.assign(configuration.settings, patch);
+    for (const [key, value] of Object.entries(patch)) {
+      const field = el("settings").elements.namedItem(key);
+      if (field) field.value = value;
+    }
+  },
+  unsaved(error) {
+    const node = el("liveAudioStatus");
+    node.hidden = !error;
+    node.textContent = error ? t("实时音频设置尚未保存 · {0}", error.message) : "";
+  },
+});
+export const pushLiveAudio = patch => liveAudio.push(patch);
 let dirty = false;
 /** The settings form has edits that were not saved. */
 export const settingsDirty = () => dirty;
@@ -209,7 +226,9 @@ async function loadPrompt(lang, id = configuration.settings.prompt_profile) {
 }
 
 export async function loadConfig() {
+  const overlay = liveAudio.overlay();
   const d = await api("/api/config");
+  Object.assign(d.settings, overlay());
   const profileChanged = d.settings.prompt_profile !== configuration?.settings.prompt_profile;
   configuration = d;
   dirty = false;
@@ -446,7 +465,7 @@ export function setupConfig(updated) {
       else if (field.type === "number") c[k] = Number(field.value);
       else c[k] = field.value.trim();
     }
-    await api("/api/config", c, "PUT");
+    await liveAudio.saveSettings(c, settings => api("/api/config", settings, "PUT"));
     await loadConfig();
     await voiceStatus();
     notify(

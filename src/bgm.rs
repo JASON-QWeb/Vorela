@@ -2,18 +2,14 @@ use crate::{
     api::Problem,
     config,
     library::{BgmTrack, bgm_list},
+    media::{Media, Part},
     music::{self, Provider},
-    output,
     state::{App, Screen, lock},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{Json, extract::State};
 use serde::Deserialize;
 use serde_json::{Value, json};
-
-pub fn notify(app: &App) {
-    app.notify_stage(json!({"event":"bgm_state","bgm":output::bgm_snapshot(app)}));
-}
 
 impl Screen {
     pub fn advance_bgm(&mut self, items: &[BgmTrack]) {
@@ -44,6 +40,7 @@ pub fn enqueue(app: &App, mut item: BgmTrack) -> Result<()> {
     );
     item.id = uuid::Uuid::new_v4();
     item.source_ext.clear();
+    let mut media = Media::lock(app);
     let has_rotation = !bgm_list(app)?.is_empty();
     let mut s = lock(&app.screen);
     ensure!(s.bgm_requests.len() < 50, "点歌队列已满");
@@ -55,7 +52,7 @@ pub fn enqueue(app: &App, mut item: BgmTrack) -> Result<()> {
     }
     s.bgm_enabled = true;
     drop(s);
-    notify(app);
+    media.changed(&[Part::Bgm]);
     Ok(())
 }
 
@@ -84,6 +81,7 @@ pub async fn import(State(app): State<App>, Json(q): Json<Lookup>) -> Result<Jso
             }
         }
     }
+    let mut media = Media::lock(&app);
     config::write_json(&app.dir.join("bgm.json"), &items)?;
     {
         let mut s = lock(&app.screen);
@@ -94,7 +92,7 @@ pub async fn import(State(app): State<App>, Json(q): Json<Lookup>) -> Result<Jso
             s.bgm_revision = s.bgm_revision.wrapping_add(1);
         }
     }
-    notify(&app);
+    media.changed(&[Part::Bgm]);
     Ok(Json(json!({"added":items.len()-original})))
 }
 

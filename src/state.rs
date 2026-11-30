@@ -11,6 +11,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -80,19 +81,35 @@ pub struct Rtc {
     pub user_id: String,
     pub token: String,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub struct StageSong {
+    pub prepared_version: u64,
     pub playback_id: String,
     pub track_id: String,
     pub title: String,
     pub state: String, // "prepare" | "play"
-    pub started_at: u64,
+    pub started_at: Option<Instant>,
     pub volume: f32,
+}
+impl StageSong {
+    pub fn snapshot(&self, time: Instant) -> Value {
+        let elapsed_ms = self.started_at.map_or(0, |start| {
+            time.saturating_duration_since(start).as_millis() as u64
+        });
+        serde_json::json!({
+            "playback_id": self.playback_id, "track_id": self.track_id, "title": self.title,
+            "state": self.state, "elapsed_ms": elapsed_ms, "volume": self.volume,
+        })
+    }
 }
 #[derive(Default)]
 pub struct Screen {
     pub lease: String,
-    pub seen: u64,
+    pub lease_epoch: u64,
+    pub lease_start_epoch: u64,
+    pub claim_id: Option<uuid::Uuid>,
+    revoked_claims: Vec<(String, uuid::Uuid)>,
+    pub seen: Option<Instant>,
     pub rtc: Option<Rtc>,
     pub tone: Option<crate::soundcheck::Tone>,
     pub poster: Option<(u64, bytes::Bytes)>,
@@ -105,6 +122,47 @@ pub struct Screen {
     pub failed_bgm: std::collections::HashSet<uuid::Uuid>,
     pub bgm_revision: u64,
 }
+impl Screen {
+    pub fn epoch_in_lease(&self, epoch: u64) -> bool {
+        (self.lease_start_epoch..=self.lease_epoch).contains(&epoch)
+    }
+
+    pub fn claim_revoked(&self, client: &str, id: uuid::Uuid) -> bool {
+        self.revoked_claims
+            .iter()
+            .any(|(c, revoked)| c == client && *revoked == id)
+    }
+
+    fn advance_claim_epoch(&mut self) {
+        self.lease_epoch += 1;
+        self.revoked_claims.clear();
+    }
+
+    pub fn revoke_claim(&mut self, client: &str, id: uuid::Uuid) {
+        if self.claim_revoked(client, id) {
+            return;
+        }
+        if self.revoked_claims.len() == 32 {
+            // Invalidate every outstanding claim in this epoch before forgetting any revocation.
+            self.advance_claim_epoch();
+        } else {
+            self.revoked_claims.push((client.to_owned(), id));
+        }
+    }
+
+    pub fn release_lease(&mut self) -> String {
+        self.advance_claim_epoch();
+        self.lease_start_epoch = self.lease_epoch;
+        self.seen = None;
+        let previous = std::mem::take(&mut self.lease);
+        if let Some(id) = self.claim_id.take() {
+            // Also reject reuse of the just-released ID with the new epoch in the response.
+            self.revoked_claims.push((previous.clone(), id));
+        }
+        previous
+    }
+}
+
 pub struct Inner {
     pub dir: PathBuf,
     pub tokens: Tokens,
@@ -114,16 +172,22 @@ pub struct Inner {
     pub screen: Mutex<Screen>,
     pub run: Mutex<Option<Arc<Run>>>,
     pub gate: tokio::sync::Mutex<()>,
+    pub session_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub journal_writable: Mutex<bool>,
     pub http: reqwest::Client,
     pub quit: CancellationToken,
-    pub voice_process: tokio::sync::Mutex<Option<tokio::process::Child>>,
-    pub chat_process: tokio::sync::Mutex<Option<tokio::process::Child>>,
+    pub voice_process: tokio::sync::Mutex<Option<crate::process_group::ProcessGroup>>,
+    pub chat_process: tokio::sync::Mutex<Option<crate::process_group::ProcessGroup>>,
     pub obs_gate: tokio::sync::Mutex<()>,
     pub music_lookups: Arc<tokio::sync::Semaphore>,
     pub library_gate: tokio::sync::Mutex<()>,
     pub sdk_gate: tokio::sync::Mutex<()>,
     pub seen: Mutex<VecDeque<String>>,
     pub stage_tx: tokio::sync::broadcast::Sender<Value>,
+    pub media_version: Mutex<u64>,
+    pub http_gate: tokio::sync::RwLock<()>,
+    pub on_air: tokio::sync::RwLock<()>,
+    pub dance_changed: tokio::sync::Notify,
     pub boot_id: String,
 }
 pub type App = Arc<Inner>;
@@ -143,7 +207,7 @@ impl Inner {
             .into(),
             ..View::default()
         };
-        let (stage_tx, _) = tokio::sync::broadcast::channel(32);
+        let (stage_tx, _) = tokio::sync::broadcast::channel(128);
         Ok(Arc::new(Self {
             conf: Mutex::new(conf),
             prompts,
@@ -153,6 +217,8 @@ impl Inner {
             screen: Mutex::new(Screen::default()),
             run: Mutex::new(None),
             gate: tokio::sync::Mutex::new(()),
+            session_task: Mutex::new(None),
+            journal_writable: Mutex::new(true),
             http: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(8))
                 .redirect(reqwest::redirect::Policy::none())
@@ -166,11 +232,18 @@ impl Inner {
             sdk_gate: tokio::sync::Mutex::new(()),
             seen: Mutex::new(VecDeque::new()),
             stage_tx,
+            media_version: Default::default(),
+            http_gate: Default::default(),
+            on_air: Default::default(),
+            dance_changed: Default::default(),
             boot_id: uuid::Uuid::new_v4().to_string(),
         }))
     }
     pub fn notify_stage(&self, payload: Value) {
         let _ = self.stage_tx.send(payload);
+    }
+    pub fn is_dancing(&self) -> bool {
+        lock(&self.screen).dance.is_some()
     }
     pub fn config(&self) -> Settings {
         lock(&self.conf).clone()
@@ -199,16 +272,25 @@ impl Inner {
     }
     pub fn snapshot(&self) -> View {
         let mut v = lock(&self.view).clone();
-        if now().saturating_sub(lock(&self.screen).seen) > 12_000 {
+        if lock(&self.screen)
+            .seen
+            .is_none_or(|seen| seen.elapsed() > std::time::Duration::from_secs(12))
+        {
             v.output.clear();
             v.bgm_status.clear();
+        }
+        let run = lock(&self.run).clone();
+        if let Some(run) = run {
+            v.pending = v.pending.saturating_add(lock(&run.dance_gifts).pending());
         }
         if v.subtitle_until < now() {
             v.subtitle.clear();
         }
         v
     }
-    pub fn journal(&self, v: &Value) -> Result<()> {
-        config::write_json(&self.dir.join("open-session.json"), v)
+    pub fn with_journal<T>(&self, write: impl FnOnce(&std::path::Path) -> Result<T>) -> Result<T> {
+        let writable = lock(&self.journal_writable);
+        anyhow::ensure!(*writable, "Vorela 正在退出");
+        write(&self.dir.join("open-session.json"))
     }
 }

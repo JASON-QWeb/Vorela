@@ -21,6 +21,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+#[derive(Debug)]
 pub struct Problem(anyhow::Error);
 impl From<anyhow::Error> for Problem {
     fn from(e: anyhow::Error) -> Self {
@@ -52,6 +53,10 @@ fn busy(app: &App) -> Result<()> {
     Ok(())
 }
 pub fn routes() -> Router<App> {
+    let audience_inputs = Router::new()
+        .route("/api/ingest", post(incoming))
+        .route("/api/simulate", post(simulate))
+        .layer(DefaultBodyLimit::max(16 * 1024));
     let audio_uploads = Router::new()
         .route(
             "/api/tracks/{value}",
@@ -117,13 +122,12 @@ pub fn routes() -> Router<App> {
         .route("/api/frame/{client}/{id}", put(frame))
         .route("/api/monitor", get(monitor))
         .route("/api/output", post(screen))
-        .route("/api/ingest", post(incoming))
-        .route("/api/simulate", post(simulate))
         .route("/api/events/clear", post(events_clear))
         .route("/api/recording", post(recording))
         .route("/api/quit", post(quit))
         .route("/sdk/trtc.js", get(sdk))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .merge(audience_inputs)
         .merge(audio_uploads)
         .merge(crate::dance::routes())
 }
@@ -131,7 +135,11 @@ async fn status(State(app): S) -> Json<Value> {
     let mut v = json!(app.snapshot());
     let s = lock(&app.screen);
     v["bgm_requests"] = json!(s.bgm_requests.iter().map(|t| &t.title).collect::<Vec<_>>());
-    v["dance"] = json!(s.dance);
+    v["dance"] = json!(
+        s.dance
+            .as_ref()
+            .map(|d| d.snapshot(tokio::time::Instant::now()))
+    );
     v["bgm_requested"] = json!(s.requested_bgm.is_some());
     Json(v)
 }
@@ -155,10 +163,14 @@ async fn update(State(app): S, Json(c): Json<Settings>) -> Api<Json<Value>> {
     if previous.prompt_profile != c.prompt_profile {
         app.prompts.prepare(&c.prompt_profile, None)?;
     }
-    config::write_json(&app.dir.join("settings.json"), &c)?;
-    *lock(&app.conf) = c;
     if lang_changed {
-        services::ModelService::Voice.stop(&app).await;
+        services::ModelService::Voice.stop(&app).await?;
+    }
+    config::write_json(&app.dir.join("settings.json"), &c)?;
+    {
+        let mut media = crate::media::Media::lock(&app);
+        *lock(&app.conf) = c;
+        media.changed(&[crate::media::Part::Bgm]);
     }
     Ok(ok())
 }
@@ -280,8 +292,7 @@ async fn command(State(app): S, Json(c): Json<Act>) -> Api<Json<Value>> {
             app.event("动作", s);
         }
         "interrupt" => {
-            let run = app.active()?;
-            speech::interrupt(&app, &run);
+            speech::interrupt(&app)?;
             app.event("播出", "操作员打断播出");
         }
         "reset" => session::signal(&app, 15, json!({}))?,
@@ -317,11 +328,7 @@ async fn media(State(app): S, b: Bytes) -> Api<Json<Value>> {
     let run = app.active()?;
     let epoch = *run.epoch.borrow();
     let pcm = audio::decode(&b).await?;
-    let current = app.active()?;
-    if !std::sync::Arc::ptr_eq(&current, &run) || epoch != *current.epoch.borrow() {
-        return Err(anyhow::anyhow!("会话或播出队列已经切换，请重新选择音频").into());
-    }
-    speech::enqueue_in(&app, &run, Job::Media(pcm, String::new()), false)?;
+    speech::enqueue_decoded(&app, &run, epoch, pcm)?;
     Ok(ok())
 }
 async fn voice(State(app): S) -> Json<Value> {
@@ -615,17 +622,14 @@ async fn bgm_add(
     b: Bytes,
 ) -> Api<Json<Value>> {
     let item = crate::library::bgm_add(&app, &title, ext_header(&h), &b).await?;
-    app.notify_stage(json!({"event": "bgm_state", "bgm": output::bgm_snapshot(&app)}));
     Ok(Json(json!(item)))
 }
 async fn bgm_remove(State(app): S, Path(id): Path<uuid::Uuid>) -> Api<Json<Value>> {
     crate::library::bgm_remove(&app, id).await?;
-    app.notify_stage(json!({"event": "bgm_state", "bgm": output::bgm_snapshot(&app)}));
     Ok(ok())
 }
 async fn bgm_clear(State(app): S) -> Api<Json<Value>> {
     let removed = crate::library::bgm_clear(&app).await?;
-    app.notify_stage(json!({"event": "bgm_state", "bgm": output::bgm_snapshot(&app)}));
     Ok(Json(json!({"ok": true, "removed": removed})))
 }
 async fn bgm_audio(State(app): S, Path(id): Path<uuid::Uuid>) -> Api<Response> {
@@ -652,6 +656,7 @@ struct AudioLiveUpdate {
     bgm_duck_percent: Option<u32>,
 }
 async fn audio_live(State(app): S, Json(q): Json<AudioLiveUpdate>) -> Api<Json<Value>> {
+    let _g = app.gate.lock().await;
     let mut cfg = app.config();
     if let Some(m) = q.song_audio_mode {
         cfg.song_audio_mode = m;
@@ -671,41 +676,48 @@ async fn audio_live(State(app): S, Json(q): Json<AudioLiveUpdate>) -> Api<Json<V
     cfg.validate()?;
     let song_vol = cfg.song_volume as f32 / 100.0;
     config::write_json(&app.dir.join("settings.json"), &cfg)?;
+    let mut media = crate::media::Media::lock(&app);
     *lock(&app.conf) = cfg;
-    {
-        if let Some(ref mut s) = lock(&app.screen).song {
-            s.volume = song_vol;
-        }
+    if let Some(s) = lock(&app.screen).song.as_mut() {
+        s.volume = song_vol;
     }
-    app.notify_stage(json!({"event": "song_volume", "volume": song_vol}));
-    app.notify_stage(json!({"event": "bgm_state", "bgm": output::bgm_snapshot(&app)}));
+    media.changed(&[crate::media::Part::Song, crate::media::Part::Bgm]);
     Ok(ok())
 }
 
+fn stage_subscription(
+    app: &App,
+) -> (
+    std::collections::VecDeque<Value>,
+    tokio::sync::broadcast::Receiver<Value>,
+) {
+    let media = crate::media::Media::lock(app);
+    (media.snapshot(), app.stage_tx.subscribe())
+}
+
 async fn stage_events(State(app): S) -> Response {
-    let rx = app.stage_tx.subscribe();
-    let initial = json!({"event": "bgm_state", "bgm": output::bgm_snapshot(&app)});
-    let stream =
-        futures_util::stream::unfold((Some(initial), rx), |(mut first, mut rx)| async move {
-            if let Some(init) = first.take() {
-                let chunk = Bytes::from(format!("data: {init}\n\n"));
-                return Some((Ok::<_, std::convert::Infallible>(chunk), (None, rx)));
-            }
-            loop {
-                match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
-                    Ok(Ok(val)) => {
-                        let chunk = Bytes::from(format!("data: {val}\n\n"));
-                        return Some((Ok(chunk), (None, rx)));
-                    }
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
-                    Err(_) => {
-                        return Some((Ok(Bytes::from_static(b": ping\n\n")), (None, rx)));
-                    }
+    let (initial, rx) = stage_subscription(&app);
+    let quit = app.quit.clone();
+    let stream = futures_util::stream::unfold(
+        (initial, rx, app),
+        |(mut pending, mut rx, app)| async move {
+            let chunk = loop {
+                if let Some(event) = pending.pop_front() {
+                    break Bytes::from(format!("data: {event}\n\n"));
                 }
-            }
-        });
-    let stream = stream.take_until(app.quit.clone().cancelled_owned());
+                match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
+                    Ok(Ok(event)) => pending.push_back(event),
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                        (pending, rx) = stage_subscription(&app);
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
+                    Err(_) => break Bytes::from_static(b": ping\n\n"),
+                }
+            };
+            Some((Ok::<_, std::convert::Infallible>(chunk), (pending, rx, app)))
+        },
+    )
+    .take_until(quit.cancelled_owned());
     let mut r = Response::new(axum::body::Body::from_stream(stream));
     r.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -728,18 +740,4 @@ async fn choreo(State(app): S, Json(q): Json<Choreo>) -> Api<Json<Value>> {
 }
 
 #[cfg(test)]
-mod stage_shutdown_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn an_open_stage_stream_finishes_when_the_studio_quits() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = crate::state::Inner::new(dir.path().to_owned()).unwrap();
-        let response = stage_events(State(app.clone())).await;
-        let mut events = response.into_body().into_data_stream();
-        assert!(events.next().await.unwrap().is_ok());
-        app.quit.cancel();
-        let end = tokio::time::timeout(std::time::Duration::from_secs(2), events.next()).await;
-        assert!(end.unwrap().is_none());
-    }
-}
+mod tests;

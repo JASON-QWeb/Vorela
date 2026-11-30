@@ -51,7 +51,7 @@ impl ModelService {
             Self::Chat => "chat",
         }
     }
-    fn process(self, app: &App) -> &tokio::sync::Mutex<Option<tokio::process::Child>> {
+    fn process(self, app: &App) -> &tokio::sync::Mutex<Option<crate::process_group::ProcessGroup>> {
         match self {
             Self::Voice => &app.voice_process,
             Self::Chat => &app.chat_process,
@@ -118,37 +118,54 @@ impl ModelService {
             Self::Chat => v["data"].is_array(),
         }
     }
-    pub async fn stop(self, app: &App) {
-        let mut process = self.process(app).lock().await;
-        if let Some(mut c) = process.take() {
-            let _ = c.kill().await;
-            let _ = c.wait().await;
+    async fn stop_process(slot: &mut Option<crate::process_group::ProcessGroup>) -> Result<()> {
+        if let Some(group) = slot.as_mut() {
+            group
+                .stop()
+                .await
+                .map_err(|e| anyhow::anyhow!("无法停止本机模型进程组：{e}"))?;
+            *slot = None;
         }
+        Ok(())
+    }
+
+    pub async fn stop(self, app: &App) -> Result<()> {
+        let mut slot = self.process(app).lock().await;
+        Self::stop_process(&mut slot).await
     }
     pub async fn launch(self, app: &App) -> Result<&'static str> {
         let mut process = self.process(app).lock().await;
         let desired_lang = app.config().live_language;
-        if self.ready(app).await {
+        let ready = tokio::select! {
+            biased;
+            _ = app.quit.cancelled() => anyhow::bail!("Vorela 正在退出"),
+            ready = self.ready(app) => ready,
+        };
+        if ready {
             if matches!(self, Self::Voice) {
-                let loaded = Self::voice_loaded_language(app).await;
+                let loaded = tokio::select! {
+                    biased;
+                    _ = app.quit.cancelled() => anyhow::bail!("Vorela 正在退出"),
+                    lang = Self::voice_loaded_language(app) => lang,
+                };
                 if loaded.as_deref() == Some(desired_lang.as_str()) {
                     return Ok("本机服务已就绪");
                 }
-                if let Some(mut old) = process.take() {
-                    let _ = old.kill().await;
-                    let _ = old.wait().await;
-                } else {
-                    anyhow::bail!("本机语音端口 19849 正运行另一语言实例，请先结束旧进程后再启动");
-                }
+                ensure!(
+                    process.is_some(),
+                    "本机语音端口 19849 正运行另一语言实例，请先结束旧进程后再启动"
+                );
+                Self::stop_process(&mut process).await?;
             } else {
                 return Ok("本机服务已就绪");
             }
         }
         if let Some(c) = process.as_mut()
-            && c.try_wait()?.is_none()
+            && c.status()?.is_none()
         {
             return Ok("本机服务正在启动");
         }
+        Self::stop_process(&mut process).await?;
         let dir = self.dir(app);
         config::prepare_dir(&dir)?;
         config::atomic(
@@ -187,19 +204,32 @@ impl ModelService {
         if matches!(self, Self::Voice) {
             cmd.env("VORELA_VOICE_LANG", &desired_lang);
         }
-        let c = cmd.spawn().context("无法启动本机模型服务")?;
+        ensure!(!app.quit.is_cancelled(), "Vorela 正在退出");
+        let c =
+            crate::process_group::ProcessGroup::spawn(&mut cmd).context("无法启动本机模型服务")?;
         *process = Some(c);
         Ok("正在启动本机模型，首次使用会下载依赖与权重")
     }
     /// `{"message"}` for the settings banner, plus `{"progress"}` while the service starts.
     pub async fn status(self, app: &App) -> Value {
-        let mut pro = self.process(app).lock().await;
-        if let Some(c) = pro.as_mut()
-            && let Ok(Some(s)) = c.try_wait()
-        {
-            let message = format!("进程已退出（{s}）。详见数据目录中的 {}.log", self.name());
-            return json!({"message":message});
+        let pro = self.process(app).lock().await;
+        if let Some(group) = pro.as_ref() {
+            match group.status() {
+                Ok(Some(status)) => {
+                    let message = format!(
+                        "进程已退出（{status}）。详见数据目录中的 {}.log",
+                        self.name()
+                    );
+                    return json!({"message":message});
+                }
+                Err(error) => {
+                    return json!({"message":format!("无法查询本机模型进程状态：{error}")});
+                }
+                Ok(None) => (),
+            }
         }
+        let starting = pro.is_some();
+        drop(pro);
         if self.ready(app).await {
             if matches!(self, Self::Voice) {
                 let desired = app.config().live_language;
@@ -215,7 +245,7 @@ impl ModelService {
             }
             return json!({"message":"已就绪"});
         }
-        if pro.is_some() {
+        if starting {
             let progress = startup_progress(&self.dir(app), &self.log(app));
             json!({"message":"启动中","progress":progress})
         } else {

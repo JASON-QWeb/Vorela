@@ -10,15 +10,7 @@ impl Drop for AbortOnDrop {
 }
 
 pub(super) fn clear_stage_song(app: &App) {
-    let had_song = lock(&app.screen).song.take().is_some();
-    if had_song {
-        app.notify_stage(json!({"event": "song_stop"}));
-    }
-}
-
-pub(super) fn notify_bgm_state(app: &App) {
-    let bgm = crate::output::bgm_snapshot(app);
-    app.notify_stage(json!({"event": "bgm_state", "bgm": bgm}));
+    Media::lock(app).clear_song();
 }
 
 fn song_phrase(
@@ -38,7 +30,7 @@ fn song_phrase(
 
 pub(super) async fn play_track(
     app: &App,
-    run: &Run,
+    run: &Arc<Run>,
     o: u64,
     at: &mut Option<u64>,
     id: uuid::Uuid,
@@ -58,17 +50,14 @@ pub(super) async fn play_track(
     let title = crate::config::resolve_song_title(&cfg, &raw_title);
     let use_stage_audio = cfg.song_audio_mode == "stage";
 
-    begin_song(app, run, &title);
     let playback_id = uuid::Uuid::new_v4().to_string();
-    if use_stage_audio {
-        prepare_stage(
-            app,
-            id,
-            &title,
-            &playback_id,
-            cfg.song_volume as f32 / 100.0,
-        );
-    }
+    let prepared = begin_song(
+        app,
+        run,
+        o,
+        &title,
+        use_stage_audio.then_some((id, &playback_id)),
+    )?;
     sing_intro(app, run, o, at, &cfg, &title, use_stage_audio).await?;
     app.event("唱歌", format!("开始演唱《{title}》"));
 
@@ -83,10 +72,19 @@ pub(super) async fn play_track(
         label: "唱歌神态",
         action: sing_act,
     });
-    let sync_guard = use_stage_audio
-        .then(|| schedule_stage(app.clone(), playback_id, id, title.clone(), sync_offset_ms));
+    let sync_guard = prepared.map(|version| {
+        schedule_stage(
+            app.clone(),
+            run.clone(),
+            o,
+            playback_id,
+            version,
+            sync_offset_ms,
+        )
+    });
 
-    let sent_sing_action = stream_pcm_cued(app, run, o, at, pcm, String::new(), sing_cue).await?;
+    let sent_sing_action =
+        stream_pcm_cued(app, run, o, at, pcm, String::new(), PcmKind::Song(sing_cue)).await?;
 
     // Wait the remaining sync tail so the song finishes cleanly before unmuting TRTC or resetting pose.
     let tail_ms = if use_stage_audio {
@@ -102,9 +100,24 @@ pub(super) async fn play_track(
     finish_song(app, run, o, &cfg, &title, sent_sing_action).await
 }
 
-fn begin_song(app: &App, run: &Run, title: &str) {
+fn current_run(app: &App, run: &Run, epoch: u64) -> bool {
+    !run.stop.is_cancelled()
+        && *run.epoch.borrow() == epoch
+        && lock(&app.run)
+            .as_deref()
+            .is_some_and(|active| std::ptr::eq(active, run))
+}
+
+pub(super) fn begin_song(
+    app: &App,
+    run: &Run,
+    epoch: u64,
+    title: &str,
+    stage: Option<(uuid::Uuid, &str)>,
+) -> Result<Option<u64>> {
+    let mut media = Media::lock(app);
+    ensure!(current_run(app, run, epoch), "播出内容已取消");
     {
-        // Lock song_gifts briefly when entering singing state for strict ordering with gift buffering.
         let _g = lock(&run.song_gifts);
         run.singing.store(true, Ordering::SeqCst);
     }
@@ -113,26 +126,22 @@ fn begin_song(app: &App, run: &Run, title: &str) {
         v.singing = true;
         v.current_song = title.to_owned();
     }
-    // Pause BGM cleanly before the spoken intro and singing start.
-    notify_bgm_state(app);
-}
-
-fn prepare_stage(app: &App, id: uuid::Uuid, title: &str, playback_id: &str, vol: f32) {
+    let Some((id, playback_id)) = stage else {
+        media.changed(&[Part::Bgm]);
+        return Ok(None);
+    };
+    let vol = app.config().song_volume as f32 / 100.0;
     lock(&app.screen).song = Some(crate::state::StageSong {
+        prepared_version: media.version() + 1,
         playback_id: playback_id.to_owned(),
         track_id: id.to_string(),
         title: title.to_owned(),
         state: "prepare".into(),
-        started_at: 0,
+        started_at: None,
         volume: vol,
     });
-    app.notify_stage(json!({
-        "event": "song_prepare",
-        "playback_id": playback_id,
-        "track_id": id.to_string(),
-        "title": title,
-        "volume": vol,
-    }));
+    media.changed(&[Part::Song, Part::Bgm]);
+    Ok(Some(media.version()))
 }
 
 async fn sing_intro(
@@ -171,42 +180,41 @@ async fn sing_intro(
 }
 
 fn schedule_stage(
-    app_clone: App,
-    pid: String,
-    id: uuid::Uuid,
-    song_title: String,
+    app: App,
+    run: Arc<Run>,
+    epoch: u64,
+    playback_id: String,
+    version: u64,
     sync_offset_ms: u64,
 ) -> AbortOnDrop {
-    let tid = id.to_string();
     AbortOnDrop(Some(tokio::spawn(async move {
-        if sync_offset_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(sync_offset_ms)).await;
-        }
-        let started_at = now();
-        let current_vol = app_clone.config().song_volume as f32 / 100.0;
-        let active = {
-            let mut sc = lock(&app_clone.screen);
-            if let Some(ref mut s) = sc.song
-                && s.playback_id == pid
-            {
-                s.state = "play".into();
-                s.started_at = started_at;
-                s.volume = current_vol;
-                true
-            } else {
-                false
-            }
-        };
-        if active {
-            app_clone.notify_stage(json!({
-                "event": "song_play",
-                "playback_id": pid,
-                "track_id": tid,
-                "title": song_title,
-                "volume": current_vol,
-            }));
-        }
+        tokio::time::sleep(Duration::from_millis(sync_offset_ms)).await;
+        start_prepared_song(&app, &run, epoch, &playback_id, version);
     })))
+}
+
+pub(super) fn start_prepared_song(
+    app: &App,
+    run: &Run,
+    epoch: u64,
+    playback_id: &str,
+    version: u64,
+) {
+    let mut media = Media::lock(app);
+    if !current_run(app, run, epoch) {
+        return;
+    }
+    {
+        let mut sc = lock(&app.screen);
+        let Some(song) = sc.song.as_mut().filter(|s| {
+            s.playback_id == playback_id && s.prepared_version == version && s.state == "prepare"
+        }) else {
+            return;
+        };
+        song.state = "play".into();
+        song.started_at = Some(Instant::now());
+    }
+    media.changed(&[Part::Song]);
 }
 
 async fn finish_song(

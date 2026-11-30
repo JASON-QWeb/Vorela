@@ -21,9 +21,12 @@ export async function loadDances(preferred = select.value) {
   select.replaceChildren();
   if (!clips.length) select.add(new Option(t("暂无舞蹈视频"), ""));
   for (const clip of clips) {
-    const seconds = Math.floor(clip.duration);
-    const duration = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
-    select.add(new Option(clip.title + " · " + duration, clip.id));
+    let label = clip.title;
+    if (Number.isFinite(clip.duration) && clip.duration > 0) {
+      const seconds = Math.floor(clip.duration);
+      label += " · " + Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+    }
+    select.add(new Option(label, clip.id));
   }
   if (clips.some(c => c.id === preferred)) select.value = preferred;
   paintDance(state);

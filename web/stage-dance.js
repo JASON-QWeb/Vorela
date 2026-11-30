@@ -2,6 +2,7 @@ function sendReceipt(client, token, id, state) {
   return fetch("/api/stage/dance/" + id, {
     method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
     body: JSON.stringify({ client, state }),
+    signal: AbortSignal.timeout(4000),
   });
 }
 
@@ -27,6 +28,7 @@ export function dancePlayer(client, token, setAudio) {
       if (response.ok && state === "playing") item.ack = true;
     } catch {} finally {
       item.reporting = false;
+      if (state === "playing" && item.finished) report(item, item.finished);
     }
   }
   function finish(item, state) {
@@ -46,6 +48,7 @@ export function dancePlayer(client, token, setAudio) {
   }
   unlock.onclick = () => { if (current) start(current); };
   return {
+    active: () => current !== null,
     visible: () => current && !current.video.hidden ? current : null,
     sync(dance) {
       if (current && current.id === dance?.id) {
@@ -62,8 +65,8 @@ export function dancePlayer(client, token, setAudio) {
       video.playsInline = true;
       video.onloadedmetadata = () => {
         if (current !== item) return;
-        if (dance.started) {
-          const elapsed = Math.max(0, (Date.now() - dance.started) / 1000);
+        const elapsed = (dance.elapsed_ms || 0) / 1000;
+        if (elapsed > 0) {
           if (elapsed >= video.duration) { finish(item, "ended"); return; }
           video.currentTime = elapsed;
         }

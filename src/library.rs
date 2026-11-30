@@ -198,10 +198,12 @@ pub async fn bgm_add(
     let file = bgm_path(app, t.id, ext);
     config::atomic(&file, &stored)?;
     items.push(t.clone());
+    let mut media = crate::media::Media::lock(app);
     if let Err(e) = config::write_json(&app.dir.join("bgm.json"), &items) {
         let _ = std::fs::remove_file(file);
         return Err(e);
     }
+    media.changed(&[crate::media::Part::Bgm]);
     Ok(t)
 }
 pub async fn bgm_remove(app: &App, id: Uuid) -> Result<()> {
@@ -212,6 +214,7 @@ pub async fn bgm_remove(app: &App, id: Uuid) -> Result<()> {
         .position(|t| t.id == id)
         .context("找不到背景音乐")?;
     let removed = items.remove(index);
+    let mut media = crate::media::Media::lock(app);
     config::write_json(&app.dir.join("bgm.json"), &items)?;
     {
         let mut s = crate::state::lock(&app.screen);
@@ -225,6 +228,8 @@ pub async fn bgm_remove(app: &App, id: Uuid) -> Result<()> {
         }
         s.bgm_revision = s.bgm_revision.wrapping_add(1);
     }
+    media.changed(&[crate::media::Part::Bgm]);
+    drop(media);
     if removed.online.is_some() {
         return Ok(());
     }
@@ -243,6 +248,7 @@ pub async fn bgm_clear(app: &App) -> Result<usize> {
     let _g = app.library_gate.lock().await;
     let items = bgm_list(app)?;
     let count = items.len();
+    let mut media = crate::media::Media::lock(app);
     config::write_json(&app.dir.join("bgm.json"), &Vec::<BgmTrack>::new())?;
     {
         let mut s = crate::state::lock(&app.screen);
@@ -253,6 +259,8 @@ pub async fn bgm_clear(app: &App) -> Result<usize> {
         s.failed_bgm.clear();
         s.bgm_revision = s.bgm_revision.wrapping_add(1);
     }
+    media.changed(&[crate::media::Part::Bgm]);
+    drop(media);
     for t in items.into_iter().filter(|t| t.online.is_none()) {
         let ext = if t.source_ext.is_empty() {
             "wav"

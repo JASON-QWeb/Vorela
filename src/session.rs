@@ -2,7 +2,7 @@ use crate::{
     audience,
     audio::checked,
     config::{self, key, now},
-    speech::{self, Offer},
+    speech,
     state::{App, View, lock},
     vidu,
     wire::{self, Command, Packet},
@@ -18,25 +18,22 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    sync::{mpsc, watch},
-    time::sleep,
-};
+use tokio::{sync::watch, time::sleep};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingGift {
     pub author: Option<String>,
     pub gift_name: String,
-    pub count: u32,
+    pub count: u64,
 }
 
 pub struct Run {
+    journal_owner: uuid::Uuid,
     pub stop: CancellationToken,
     pub epoch: watch::Sender<u64>,
-    pub wire: mpsc::Sender<Packet>,
-    pub jobs: mpsc::Sender<Offer>,
-    pub gifts: mpsc::Sender<Offer>,
+    pub wire: wire::queue::Sender,
+    pub offers: speech::queue::Offers,
     pub choreo: watch::Sender<bool>,
     pub next_action: AtomicU64,
     pub history: Mutex<crate::replies::History>,
@@ -48,7 +45,43 @@ pub struct Run {
     pub last_ambient_ms: AtomicU64,
     pub last_join_welcome_ms: AtomicU64,
     pub song_gifts: Mutex<Vec<PendingGift>>,
+    pub thanks_ready: tokio::sync::Notify,
+    pub dance_gifts: Mutex<crate::dance::DanceGifts>,
     pub next_track_index: AtomicUsize,
+}
+
+pub struct Receivers {
+    pub wire: wire::queue::Receiver,
+}
+
+impl Run {
+    pub fn new() -> (Arc<Self>, Receivers) {
+        let (wire, wire_rx) = wire::queue::channel();
+        let (epoch, _) = watch::channel(0);
+        let (choreo, _) = watch::channel(false);
+        let run = Arc::new(Self {
+            journal_owner: uuid::Uuid::new_v4(),
+            stop: CancellationToken::new(),
+            epoch,
+            wire,
+            offers: Default::default(),
+            choreo,
+            next_action: 0.into(),
+            history: Default::default(),
+            variants: Default::default(),
+            singing: false.into(),
+            busy: false.into(),
+            last_activity_ms: 0.into(),
+            last_song_end_ms: 0.into(),
+            last_ambient_ms: 0.into(),
+            last_join_welcome_ms: 0.into(),
+            song_gifts: Default::default(),
+            thanks_ready: Default::default(),
+            dance_gifts: Default::default(),
+            next_track_index: 0.into(),
+        });
+        (run, Receivers { wire: wire_rx })
+    }
 }
 pub fn signal(app: &App, t: u8, p: Value) -> Result<()> {
     let r = app.active()?;
@@ -62,6 +95,7 @@ pub fn signal(app: &App, t: u8, p: Value) -> Result<()> {
     Ok(())
 }
 fn reset_view(app: &App, keep_events: bool) {
+    let mut media = crate::media::Media::lock(app);
     lock(&app.seen).clear();
     lock(&app.screen).tone = None;
     let mut view = lock(&app.view);
@@ -81,15 +115,16 @@ fn reset_view(app: &App, keep_events: bool) {
         current_bgm,
         ..View::default()
     };
+    drop(view);
+    media.changed(&[crate::media::Part::Bgm]);
 }
 async fn release_run(core: &App) {
     let _g = core.gate.lock().await;
+    let mut media = crate::media::Media::lock(core);
     {
         let mut sc = lock(&core.screen);
         sc.rtc = None;
-        if sc.song.take().is_some() {
-            core.notify_stage(json!({"event": "song_stop"}));
-        }
+        sc.song = None;
     }
     {
         let mut v = lock(&core.view);
@@ -101,8 +136,10 @@ async fn release_run(core: &App) {
         v.singing = false;
         v.current_song.clear();
     }
-    core.notify_stage(json!({"event": "bgm_state", "bgm": crate::output::bgm_snapshot(core)}));
-    *lock(&core.run) = None;
+    media.changed(&[crate::media::Part::Song, crate::media::Part::Bgm]);
+    if let Some(run) = lock(&core.run).take() {
+        crate::dance::gifts::discard(core, &run, false);
+    }
 }
 pub async fn start(app: &App, keep_events: bool) -> Result<()> {
     let _g = app.gate.lock().await;
@@ -115,45 +152,33 @@ pub async fn start(app: &App, keep_events: bool) -> Result<()> {
     let k = key("vidu")?.context("请先在设置中保存 Vidu 密钥")?;
     let cfg = app.config();
     let body = vidu::create_body(app, &cfg)?;
-    app.journal(&json!({"started":now(),"id":null}))?;
-    let (wire, rx) = mpsc::channel(16);
-    let (jobs, jrx) = mpsc::channel(24);
-    let (epoch, _) = watch::channel(0);
-    let (gifts, grx) = mpsc::channel(12);
-    let (choreo, _) = watch::channel(false);
-    let run = Arc::new(Run {
-        stop: CancellationToken::new(),
-        epoch,
-        wire,
-        jobs,
-        gifts,
-        choreo,
-        next_action: 0.into(),
-        history: Default::default(),
-        variants: Default::default(),
-        singing: AtomicBool::new(false),
-        busy: AtomicBool::new(false),
-        last_activity_ms: AtomicU64::new(0),
-        last_song_end_ms: AtomicU64::new(0),
-        last_ambient_ms: AtomicU64::new(0),
-        last_join_welcome_ms: AtomicU64::new(0),
-        song_gifts: Mutex::new(Vec::new()),
-        next_track_index: AtomicUsize::new(0),
-    });
-    *lock(&app.run) = Some(run.clone());
+    let (run, rx) = Run::new();
+    let mut supervisor = lock(&app.session_task);
+    {
+        let mut slot = lock(&app.run);
+        ensure!(!app.quit.is_cancelled(), "Vorela 正在退出");
+        app.with_journal(|path| {
+            config::write_json(
+                path,
+                &json!({"started":now(),"id":null,"owner":run.journal_owner}),
+            )
+        })?;
+        *slot = Some(run.clone());
+    }
     reset_view(app, keep_events);
     let core = app.clone();
     let active = run.clone();
-    tokio::spawn(async move {
-        let worker = tokio::spawn(speech::worker(core.clone(), active.clone(), jrx, grx));
-        let schedule = tokio::spawn(crate::choreo::worker(core.clone(), active.clone()));
-        let director = tokio::spawn(crate::director::worker(core.clone(), active.clone()));
+    *supervisor = Some(tokio::spawn(async move {
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(speech::worker(core.clone(), active.clone()));
+        workers.spawn(crate::choreo::worker(core.clone(), active.clone()));
+        workers.spawn(crate::director::worker(core.clone(), active.clone()));
         let timer = active.stop.clone();
-        let limit = tokio::spawn(async move {
+        let limit = workers.spawn(async move {
             sleep(Duration::from_secs(cfg.max_minutes as u64 * 60)).await;
             timer.cancel();
         });
-        if let Err(e) = lifecycle(&core, &active, &k, body, rx).await {
+        if let Err(e) = lifecycle(&core, &active, &k, body, rx.wire).await {
             let unresolved = core.dir.join("open-session.json").exists();
             core.phase(
                 if unresolved { "unconfirmed" } else { "error" },
@@ -163,25 +188,37 @@ pub async fn start(app: &App, keep_events: bool) -> Result<()> {
         }
         active.stop.cancel();
         limit.abort();
-        let _ = worker.await;
-        let _ = schedule.await;
-        let _ = director.await;
+        while workers.join_next().await.is_some() {}
         release_run(&core).await;
-    });
+    }));
     Ok(())
+}
+fn pending_journal<T>(
+    app: &App,
+    run: &Run,
+    write: impl FnOnce(&std::path::Path) -> Result<T>,
+) -> Result<T> {
+    app.with_journal(|path| {
+        let entry: Value = config::read_json(path)?;
+        ensure!(
+            entry["id"].is_null() && entry["owner"] == run.journal_owner.to_string(),
+            "会话日志归属已变更"
+        );
+        write(path)
+    })
 }
 async fn lifecycle(
     app: &App,
     r: &Arc<Run>,
     k: &str,
     body: Value,
-    mut rx: mpsc::Receiver<Packet>,
+    mut rx: wire::queue::Receiver,
 ) -> Result<()> {
     let raw = vidu::create(app, k, body)
         .await
         .context("创建结果未确认，请核对 Vidu 控制台")?;
     if raw.status().is_client_error() && raw.status().as_u16() != 408 {
-        fs::remove_file(app.dir.join("open-session.json"))?;
+        pending_journal(app, r, |path| Ok(fs::remove_file(path)?))?;
         checked(raw, "Vidu").await?;
         unreachable!()
     }
@@ -189,7 +226,12 @@ async fn lifecycle(
     let id = created.id;
     let started = lock(&app.view).started;
     lock(&app.view).live_id = id.clone();
-    if let Err(e) = app.journal(&json!({"started":started,"id":id})) {
+    if let Err(e) = pending_journal(app, r, |path| {
+        config::write_json(
+            path,
+            &json!({"started":started,"id":id,"owner":r.journal_owner}),
+        )
+    }) {
         let _ = wire::request_end(&id, k).await;
         return Err(e.context("会话日志写入失败，已请求关闭"));
     }
@@ -197,9 +239,10 @@ async fn lifecycle(
     lock(&app.screen).rtc = created.rtc;
     let mut cause = String::new();
     if usable && !r.stop.is_cancelled() {
-        let collector = tokio::spawn(audience::youtube(app.clone(), r.stop.clone()));
+        let mut collector = tokio::task::JoinSet::new();
+        collector.spawn(audience::youtube(app.clone(), r.stop.clone()));
         cause = connected(app, r, &id, k, &mut rx).await;
-        collector.abort();
+        collector.shutdown().await;
     } else if !usable {
         cause = "未收到有效的腾讯 RTC 观看凭证".into();
     }
@@ -216,15 +259,13 @@ async fn connected(
     r: &Arc<Run>,
     id: &str,
     k: &str,
-    rx: &mut mpsc::Receiver<Packet>,
+    rx: &mut wire::queue::Receiver,
 ) -> String {
     for attempt in 0..3 {
         if r.stop.is_cancelled() {
             break;
         }
         if attempt > 0 {
-            app.phase("reconnecting", "正在恢复同一场会话");
-            speech::interrupt(app, r);
             lock(&app.view).metrics.reconnects += 1;
             let delay = Duration::from_secs(attempt);
             tokio::select! {
@@ -240,6 +281,11 @@ async fn connected(
         match wire::serve(app, r, id, k, rx).await {
             Ok(()) => return String::new(),
             Err(e) => {
+                if attempt < 2 {
+                    let mut media = crate::media::Media::lock(app);
+                    app.phase("reconnecting", "正在恢复同一场会话");
+                    speech::reset_stream(app, r, &mut media);
+                }
                 app.event("信令", format!("连接中断：{e}"));
                 if attempt == 2 {
                     return "信令恢复失败，正在结束云端会话".into();
@@ -255,21 +301,27 @@ fn ended(v: &Value) -> bool {
 fn number(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str()?.parse().ok())
 }
-fn save_report(app: &App, id: &str, v: &Value) -> Result<()> {
-    let s = &v["live"];
-    let mut view = lock(&app.view);
-    view.metrics.billed_seconds = number(&s["billed_seconds"]).map(|x| x as u64);
-    view.metrics.credits = number(&s["credits_cost"]);
-    let report = json!({"id":id,"started":view.started,"ended":now(),"cloud_status":s["status"],
-        "metrics":view.metrics,"recording":app.config().recording});
-    drop(view);
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(app.dir.join("sessions.jsonl"))?;
-    writeln!(f, "{}", report)?;
-    f.sync_data()?;
-    fs::remove_file(app.dir.join("open-session.json"))?;
+pub(crate) fn save_report(app: &App, id: &str, v: &Value) -> Result<()> {
+    app.with_journal(|path| {
+        let entry: Value = config::read_json(path)?;
+        ensure!(entry["id"].as_str() == Some(id), "会话日志归属已变更");
+        let s = &v["live"];
+        let recording = app.config().recording;
+        let mut view = lock(&app.view);
+        view.metrics.billed_seconds = number(&s["billed_seconds"]).map(|x| x as u64);
+        view.metrics.credits = number(&s["credits_cost"]);
+        let report = json!({"id":id,"started":view.started,"ended":now(),"cloud_status":s["status"],
+        "metrics":view.metrics,"recording":recording});
+        drop(view);
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(app.dir.join("sessions.jsonl"))?;
+        writeln!(f, "{}", report)?;
+        f.sync_data()?;
+        fs::remove_file(path)?;
+        Ok(())
+    })?;
     app.phase("ended", "Vidu 已确认会话结束");
     app.event("连线", "Vidu 已确认会话结束");
     Ok(())
@@ -300,7 +352,7 @@ pub async fn recover(app: &App, manual: bool) -> Result<()> {
     let j: Value = config::read_json(&p).context("没有待核对的会话")?;
     if manual {
         let path = app.dir.join(format!("operator-confirmed-{}.json", now()));
-        fs::rename(p, path)?;
+        app.with_journal(|p| Ok(fs::rename(p, path)?))?;
         app.phase("idle", "操作员已在控制台核对并解除锁定");
         return Ok(());
     }
@@ -313,8 +365,10 @@ pub async fn recover(app: &App, manual: bool) -> Result<()> {
     finish(app, &k, id).await
 }
 pub fn stop(app: &App) -> Result<()> {
+    let _media = crate::media::Media::lock(app);
     let r = lock(&app.run).clone().context("当前没有云端会话")?;
     app.phase("stopping", "正在结束云端会话");
     r.stop.cancel();
+    crate::dance::gifts::discard(app, &r, false);
     Ok(())
 }

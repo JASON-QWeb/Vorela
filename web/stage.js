@@ -1,3 +1,6 @@
+import { t } from "./i18n.js";
+import { songPlayer } from "./stage-song.js";
+import { mediaClock, readStageEvents } from "./stage-events.js";
 import { dancePlayer } from "./stage-dance.js";
 sessionStorage.removeItem("vorela.admin");
 const supplied = location.hash.slice(1);
@@ -20,7 +23,6 @@ let rtc = null,
   joining = false,
   generation = 0,
   status = "standby",
-  resumes = [],
   sdkTask,
   retryAt = 0;
 let lastFrameAt = 0,
@@ -30,7 +32,21 @@ let lastFrameAt = 0,
   width = null,
   height = null,
   stageOwner = false,
-  pollBusy = false;
+  pollPage = null;
+const resumes = new Map();
+function updateResume() {
+  resume.hidden = !resumes.size;
+  if (!resumes.size && status === "audio_blocked") status = rtc ? "waiting" : "standby";
+}
+function clearResume(source) {
+  for (const [fn, group] of resumes) if (group === source) resumes.delete(fn);
+  updateResume();
+}
+function holdResume(source, fn) {
+  if (source !== "rtc") clearResume(source);
+  resumes.set(fn, source);
+  updateResume();
+}
 function loadSdk() {
   if (window.TRTC) return Promise.resolve(window.TRTC);
   if (!sdkTask)
@@ -57,8 +73,7 @@ function clearScreen() {
   lastFrames = 0;
   lastTime = 0;
   frameRate = width = height = null;
-  resumes = [];
-  resume.hidden = true;
+  clearResume("rtc");
 }
 async function leave() {
   generation++;
@@ -110,9 +125,7 @@ async function join(id, cred) {
     });
     instance.on(T.EVENT.AUTOPLAY_FAILED, (e) => {
       if (version === generation) {
-        resumes.push(e.resume);
-        resume.hidden = false;
-        status = "audio_blocked";
+        holdResume("rtc", e.resume);
       }
     });
     instance.on(T.EVENT.REMOTE_AUDIO_AVAILABLE, () => {
@@ -148,6 +161,7 @@ async function join(id, cred) {
     if (version === generation) {
       const reason = window.TRTC ? "rtc_error" : "sdk_error";
       await leave();
+      if (generation !== version + 1 || !stageOwner) return;
       status = reason;
       retryAt = Date.now() + 5000;
     }
@@ -156,22 +170,22 @@ async function join(id, cred) {
   }
 }
 resume.onclick = async () => {
-  try {
-    await Promise.all(resumes.map((fn) => fn()));
-    resumes = [];
-    resume.hidden = true;
-    status = rtc ? "waiting" : "standby";
-  } catch {
-    status = "audio_blocked";
-  }
+  if (!stageOwner) return;
+  // Invoke each callback within this click. An in-flight retry can replace its
+  // own slot, or its source can stop while another source is still blocked.
+  await Promise.all([...resumes.keys()].map(async fn => {
+    try { await fn(); resumes.delete(fn); } catch {}
+  }));
+  updateResume();
 };
 async function frame(video, id = desired) {
+  const page = pageEpoch;
   const c = document.createElement("canvas");
   c.width = Math.min(480, video.videoWidth);
   c.height = Math.max(1, Math.round((video.videoHeight * c.width) / video.videoWidth));
   c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
   const blob = await new Promise((resolve) => c.toBlob(resolve, "image/jpeg", 0.65));
-  if (blob && id && stageOwner) {
+  if (blob && id && stageOwner && pageEpoch === page) {
     await fetch("/api/frame/" + client + "/" + encodeURIComponent(id), {
       method: "PUT",
       headers: { Authorization: "Bearer " + token },
@@ -194,7 +208,7 @@ function observe() {
     lastFrameAt = t;
     lastTime = video.currentTime;
     lastFrames = count || 0;
-    if (!resumes.length) status = "playing";
+    if (!resumes.size) status = "playing";
     frame(video).catch(() => {});
   } else if (lastFrameAt && t - lastFrameAt > 5000) {
     status = "lost";
@@ -203,8 +217,10 @@ function observe() {
 }
 let checkId = "",
   checkUrl = "",
-  checkPlayer = null;
+  checkPlayer = null, checkGen = 0;
 function stopCheck() {
+  checkGen++;
+  clearResume("check");
   if (checkPlayer) {
     checkPlayer.pause();
     checkPlayer.onended = null;
@@ -221,17 +237,20 @@ async function audition(id) {
   stopCheck();
   if (!id) return;
   checkId = id;
+  const gen = checkGen;
   try {
     const r = await fetch("/api/test-audio/" + encodeURIComponent(id), {
       headers: { Authorization: "Bearer " + token },
     });
-    if (!r.ok) throw Error("试音未就绪");
+    if (!r.ok) throw Error(t("试音未就绪"));
     const blob = await r.blob();
-    if (checkId !== id) return;
+    if (checkGen !== gen || !stageOwner) return;
     checkUrl = URL.createObjectURL(blob);
     const player = new Audio(checkUrl);
     checkPlayer = player;
     player.onended = () => {
+      if (checkGen !== gen || !stageOwner) return;
+      clearResume("check");
       fetch("/api/test-audio/" + encodeURIComponent(id) + "/" + client, {
         method: "POST",
         headers: { Authorization: "Bearer " + token },
@@ -240,12 +259,11 @@ async function audition(id) {
     try {
       await player.play();
     } catch {
-      resumes.push(() => player.play());
-      resume.hidden = false;
-      status = "audio_blocked";
+      if (checkGen !== gen || !stageOwner) return;
+      holdResume("check", () => checkPlayer === player && stageOwner && player.play());
     }
   } catch {
-    if (checkId === id) checkId = "";
+    if (checkGen === gen) stopCheck();
   }
 }
 let rtcSupported = null,
@@ -265,13 +283,16 @@ let bgmStatusText = "idle";
 let forceTakeover = false;
 const pack = () => ({
   client,
-  status,
+  status: resumes.size ? "audio_blocked" : status,
   live_id: desired || null,
   fps: frameRate,
   width,
   height,
   rtc_supported: rtcSupported,
   force: forceTakeover,
+  claim: !stageOwner,
+  lease_epoch: leaseEpoch,
+  claim_id: stageClaim?.id,
   bgm_status: bgmStatusText,
 });
 let trtcAudioMuted = false, danceAudio = false;
@@ -297,116 +318,17 @@ function applyTrtcAudioMute(muted) {
 
 const clampVol = (v) => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 1));
 
-async function fetchAudioBlob(url) {
-  const r = await fetch(url, { headers: { Authorization: "Bearer " + token } });
+async function fetchAudioBlob(url, signal) {
+  const r = await fetch(url, { headers: { Authorization: "Bearer " + token }, signal });
   if (!r.ok) throw Error("HTTP " + r.status);
   return r.blob();
 }
 
-// Singing audio
-let songPlaybackId = "";
-let songTrackId = "";
-let songUrl = "";
-let songPlaying = false;
-let songPreparePromise = null;
-let songUsedWav = false;
-
-function disposeSongPlayer() {
-  if (songAudioEl) {
-    songAudioEl.pause();
-    songAudioEl.onended = null;
-    songAudioEl.removeAttribute("src");
-    songAudioEl.load();
-  }
-  if (songUrl) {
-    URL.revokeObjectURL(songUrl);
-    songUrl = "";
-  }
-}
-
-function stopSong() {
-  songPlaybackId = "";
-  songTrackId = "";
-  songPreparePromise = null;
-  songPlaying = false;
-  songUsedWav = false;
-  disposeSongPlayer();
-  applyTrtcAudioMute(false);
-  applyBgmState();
-}
-
-function prepareSong(msg, useWav = false) {
-  if (!stageOwner || !msg?.playback_id || !msg?.track_id) return Promise.resolve();
-  pauseBgmNow();
-  if (!useWav && songPlaybackId === msg.playback_id && songPreparePromise) {
-    if (songAudioEl && msg.volume != null) songAudioEl.volume = clampVol(msg.volume);
-    return songPreparePromise;
-  }
-  disposeSongPlayer();
-  songPlaying = false;
-  const pid = msg.playback_id;
-  songPlaybackId = pid;
-  songTrackId = msg.track_id;
-  songUsedWav = useWav;
-  const task = (async () => {
-    try {
-      const path =
-        "/api/stage/track/" + encodeURIComponent(msg.track_id) + (useWav ? "/wav" : "");
-      const blob = await fetchAudioBlob(path);
-      if (songPlaybackId !== pid) return;
-      songUrl = URL.createObjectURL(blob);
-      songAudioEl.src = songUrl;
-      songAudioEl.volume = clampVol(msg.volume ?? 0.95);
-      songAudioEl.onended = () => {
-        if (songPlaybackId === pid) stopSong();
-      };
-      songAudioEl.load();
-    } catch {
-      if (songPlaybackId === pid) stopSong();
-    }
-  })();
-  songPreparePromise = task;
-  return task;
-}
-
-async function playSong(msg) {
-  if (!stageOwner || !msg?.playback_id || !msg?.track_id) return;
-  const pid = msg.playback_id;
-  if (songPlaybackId !== pid || !songUrl) {
-    await prepareSong(msg, false);
-  }
-  if (songPlaybackId !== pid || !songUrl) return;
-  songPlaying = true;
-  applyBgmState();
-  applyTrtcAudioMute(true);
-  songAudioEl.volume = clampVol(msg.volume ?? songAudioEl.volume);
-  if (msg.elapsed_ms > 150) {
-    try {
-      songAudioEl.currentTime = msg.elapsed_ms / 1000;
-    } catch {}
-  }
-  try {
-    await songAudioEl.play();
-  } catch (err) {
-    if (err?.name !== "NotAllowedError" && !songUsedWav) {
-      await prepareSong(msg, true);
-      if (songPlaybackId === pid && songUrl) {
-        try {
-          await songAudioEl.play();
-          return;
-        } catch (err2) {
-          if (err2?.name !== "NotAllowedError") {
-            stopSong();
-            return;
-          }
-        }
-      }
-    }
-    resumes.push(() => (songUrl ? songAudioEl.play() : Promise.resolve()));
-    resume.hidden = false;
-    status = "audio_blocked";
-  }
-}
+const song = songPlayer({
+  audio: songAudioEl, fetchBlob: fetchAudioBlob, owner: () => stageOwner,
+  pauseBgm: pauseBgmNow, muteRtc: applyTrtcAudioMute, resumeBgm: () => applyBgmState(),
+  blocked: fn => holdResume("song", fn), clearBlocked: () => clearResume("song"),
+});
 
 // =========================================================================
 // Background Music (BGM) Player — Never drives Vidu; auto-ducks & auto-pauses
@@ -416,10 +338,16 @@ let bgmUrl = "";
 let bgmLoadedTrackId = "";
 let bgmLoadingTrackId = "";
 let bgmLoadSeq = 0;
+let bgmLoadAbort;
+let bgmRevision = null;
 let bgmRampTimer = 0;
 let bgmAutoplayBlocked = false;
+let bgmPlayTask, bgmWavSeq, pendingAdvance, advancingSeq;
+let bgmCodecError = "";
 
 function pauseBgmNow() {
+  bgmAutoplayBlocked = false;
+  clearResume("bgm");
   clearInterval(bgmRampTimer);
   if (bgmAudioEl && !bgmAudioEl.paused) {
     bgmAudioEl.pause();
@@ -455,6 +383,10 @@ function rampBgmVolume(target, ms = 240) {
 
 function stopBgm() {
   bgmLoadSeq++;
+  pendingAdvance = null;
+  bgmCodecError = "";
+  clearResume("bgm");
+  bgmLoadAbort?.abort();
   bgmLoadingTrackId = "";
   bgmAutoplayBlocked = false;
   bgmStatusText = "idle";
@@ -472,113 +404,154 @@ function stopBgm() {
   bgmLoadedTrackId = "";
 }
 
-function queueBgmResume() {
+function bgmPaused() {
+  return bgmState?.paused_for_dance || bgmState?.paused_for_song || dance.active() || song.active();
+}
+
+function queueBgmResume(st, seq) {
   bgmStatusText = "blocked";
   if (bgmAutoplayBlocked) return;
   bgmAutoplayBlocked = true;
-  resumes.push(async () => {
+  holdResume("bgm", () => {
+    if (!currentBgm(st, seq) || !bgmAutoplayBlocked || bgmPaused()) return;
     bgmAutoplayBlocked = false;
-    if (!bgmUrl || !bgmState?.enabled || bgmState?.paused_for_song || songPlaying || songPlaybackId) {
-      return;
-    }
-    await bgmAudioEl.play();
-    bgmStatusText = "playing";
+    clearResume("bgm");
+    return startBgmPlay(st, seq);
   });
-  resume.hidden = false;
-  status = "audio_blocked";
 }
 
-async function startBgmPlay(trackId, seq, targetVol, usedWav) {
-  if (seq !== bgmLoadSeq || !stageOwner) return;
-  if (bgmState?.paused_for_song || songPlaying || songPlaybackId || !bgmState?.enabled) {
+function currentBgm(st, seq) {
+  return stageOwner && seq === bgmLoadSeq && st.revision === bgmState?.revision && st.track_id === bgmState.track_id;
+}
+function loadBgmBlob(st, seq, blob) {
+  if (bgmUrl) URL.revokeObjectURL(bgmUrl);
+  const url = bgmUrl = URL.createObjectURL(blob);
+  bgmAudioEl.src = url;
+  bgmAudioEl.volume = targetBgmVolume(bgmState);
+  bgmAudioEl.onended = () => {
+    if (!currentBgm(st, seq) || bgmUrl !== url) return;
+    bgmStatusText = "loading";
+    advanceStageBgm(st, seq).catch(() => {});
+  };
+  bgmAudioEl.load();
+}
+function startBgmPlay(st, seq) {
+  if (bgmPlayTask?.seq === seq) return bgmPlayTask.promise;
+  const task = { seq };
+  bgmPlayTask = task;
+  task.promise = playBgm(st, seq).finally(() => {
+    if (bgmPlayTask === task) bgmPlayTask = null;
+  });
+  return task.promise;
+}
+async function playBgm(st, seq) {
+  if (!currentBgm(st, seq)) return;
+  if (bgmPaused() || !bgmState?.enabled) {
     bgmStatusText = "paused";
     return;
   }
   try {
     await bgmAudioEl.play();
-    if (seq === bgmLoadSeq) {
+    if (currentBgm(st, seq)) {
+      if (bgmPaused()) return pauseBgmNow();
       bgmStatusText = "playing";
       bgmAutoplayBlocked = false;
-      if (status === "audio_blocked" && !resumes.length) {
-        status = rtc ? "waiting" : "standby";
-      }
+      clearResume("bgm");
     }
   } catch (err) {
-    if (seq !== bgmLoadSeq) return;
+    if (!currentBgm(st, seq) || bgmPaused() || err?.name === "AbortError") return;
     if (err?.name === "NotAllowedError") {
-      queueBgmResume();
+      queueBgmResume(st, seq);
       return;
     }
     // Unsupported browser codec (e.g. FLAC/Ogg in Safari): auto-fallback to universal 48kHz stereo WAV!
-    if (!usedWav) {
+    if (bgmWavSeq !== seq) {
       bgmStatusText = "loading";
       try {
         const wavBlob = await fetchAudioBlob(
-          "/api/stage/bgm/" + encodeURIComponent(trackId) + "/wav",
+          "/api/stage/bgm/" + encodeURIComponent(st.track_id) + "/wav", bgmLoadAbort.signal,
         );
-        if (seq !== bgmLoadSeq || !stageOwner) return;
-        if (bgmUrl) URL.revokeObjectURL(bgmUrl);
-        bgmUrl = URL.createObjectURL(wavBlob);
-        bgmAudioEl.src = bgmUrl;
-        bgmAudioEl.volume = targetVol;
-        bgmAudioEl.load();
-        await startBgmPlay(trackId, seq, targetVol, true);
+        if (!currentBgm(st, seq)) return;
+        bgmWavSeq = seq;
+        loadBgmBlob(st, seq, wavBlob);
+        await playBgm(st, seq);
         return;
       } catch (wavErr) {
-        if (seq !== bgmLoadSeq) return;
-        if (bgmState?.online) await advanceStageBgm(bgmState, true).catch(() => {});
-        bgmStatusText = "error:" + (wavErr?.message || "音频转码失败");
+        if (!currentBgm(st, seq) || bgmPaused()) return;
+        bgmStatusText = "error:" + (wavErr?.message || t("音频转码失败"));
+        if (st.online) await advanceStageBgm(st, seq, true).catch(() => {});
         return;
       }
     }
-    bgmStatusText = "error:" + (err?.name || "无法播放");
-    if (bgmState?.online) await advanceStageBgm(bgmState, true).catch(() => {});
+    bgmStatusText = "error:" + (err?.name || t("无法播放"));
+    if (err?.name === "NotSupportedError") bgmCodecError = bgmStatusText;
+    if (st.online) await advanceStageBgm(st, seq, true).catch(() => {});
   }
 }
 
-let advancingRevision = null;
-async function advanceStageBgm(st, failed = false) {
-  if (advancingRevision === st.revision || !stageOwner) return;
-  advancingRevision = st.revision;
+async function advanceStageBgm(st, seq, failed = false) {
+  if (!currentBgm(st, seq)) return;
+  pendingAdvance ??= { st, seq, failed };
+  if (advancingSeq === seq || bgmPaused()) return;
+  advancingSeq = seq;
   try {
     const response = await fetch("/api/stage/bgm/next", {
       method: "POST",
       headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-      body: JSON.stringify({ client, revision: st.revision, failed: failed ? st.track_id : null }),
+      body: JSON.stringify({ client, lease_epoch: leaseEpoch, revision: st.revision, track_id: st.track_id, failed: failed ? st.track_id : null }),
+      signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) throw new Error(response.statusText);
     const result = await response.json();
-    if (result.bgm && bgmState?.revision === st.revision) applyBgmState(result.bgm);
+    if (!currentBgm(st, seq)) return;
+    if (result.ok) pendingAdvance = null;
+    if (result.bgm) handleStageEvent({ ...result, event: "bgm_state" });
   } finally {
-    if (advancingRevision === st.revision) advancingRevision = null;
+    if (advancingSeq === seq) advancingSeq = null;
   }
 }
 
+function targetBgmVolume(st) {
+  const base = clampVol(st.volume ?? 0.25);
+  return st.ducked ? base * clampVol(st.duck_percent ?? 0.3) : base;
+}
+
 async function applyBgmState(nextState) {
-  if (nextState) bgmState = nextState;
+  if (nextState) {
+    const replaced = bgmRevision !== nextState.revision || bgmState?.track_id !== nextState.track_id;
+    bgmState = nextState;
+    if (replaced) {
+      stopBgm();
+      bgmRevision = nextState.revision;
+    }
+  }
   const st = bgmState;
   if (!stageOwner || !st || !st.enabled || !st.track_id) {
     stopBgm();
     return;
   }
-  if (advancingRevision === st.revision) return;
-  const pausedForSong = !!st.paused_for_song || songPlaying || !!songPlaybackId;
-  if (pausedForSong) {
+  if (bgmPaused()) {
     pauseBgmNow();
     return;
   }
-  const baseVol = clampVol(st.volume ?? 0.25);
-  const duckRatio = clampVol(st.duck_percent ?? 0.3);
-  const targetVol = st.ducked ? baseVol * duckRatio : baseVol;
+  if (pendingAdvance) {
+    const { st, seq, failed } = pendingAdvance;
+    await advanceStageBgm(st, seq, failed).catch(() => {});
+    return;
+  }
+  if (bgmCodecError) { bgmStatusText = bgmCodecError; return; }
+  const targetVol = targetBgmVolume(st);
 
   if (bgmLoadedTrackId === st.track_id && bgmUrl) {
     if (bgmAudioEl.paused && !bgmAutoplayBlocked) {
       bgmAudioEl.volume = Math.min(bgmAudioEl.volume, targetVol);
-      await startBgmPlay(st.track_id, bgmLoadSeq, targetVol, false);
+      const seq = bgmLoadSeq;
+      await startBgmPlay(st, seq);
+      if (!currentBgm(st, seq) || bgmPaused()) return;
     }
     if (!bgmAudioEl.paused) {
       bgmStatusText = "playing";
-      rampBgmVolume(targetVol, st.ducked ? 180 : 320);
+      rampBgmVolume(targetBgmVolume(bgmState), bgmState.ducked ? 180 : 320);
     }
     return;
   }
@@ -589,6 +562,8 @@ async function applyBgmState(nextState) {
   }
 
   const seq = ++bgmLoadSeq;
+  bgmLoadAbort?.abort();
+  bgmLoadAbort = new AbortController();
   const trackId = st.track_id;
   bgmLoadingTrackId = trackId;
   bgmAutoplayBlocked = false;
@@ -602,176 +577,201 @@ async function applyBgmState(nextState) {
   }
   bgmLoadedTrackId = "";
   try {
-    const blob = await fetchAudioBlob("/api/stage/bgm/" + encodeURIComponent(trackId));
-    if (seq !== bgmLoadSeq || !stageOwner) return;
-    bgmUrl = URL.createObjectURL(blob);
-    bgmAudioEl.src = bgmUrl;
-    bgmAudioEl.volume = targetVol;
-    bgmAudioEl.onended = () => {
-      if (seq !== bgmLoadSeq) return;
-      bgmLoadedTrackId = "";
-      bgmStatusText = "loading";
-      advanceStageBgm(bgmState).catch(() => {});
-    };
-    bgmAudioEl.load();
+    const blob = await fetchAudioBlob("/api/stage/bgm/" + encodeURIComponent(trackId), bgmLoadAbort.signal);
+    if (!currentBgm(st, seq)) return;
+    loadBgmBlob(st, seq, blob);
     bgmLoadedTrackId = trackId;
-    await startBgmPlay(trackId, seq, targetVol, false);
+    await startBgmPlay(st, seq);
   } catch (err) {
-    if (seq === bgmLoadSeq) {
-      bgmStatusText = "error:" + (err?.message || "加载失败");
-      if (st.online) await advanceStageBgm(st, true).catch(() => {});
+    if (currentBgm(st, seq)) {
+      bgmStatusText = "error:" + (err?.message || t("加载失败"));
+      if (st.online) await advanceStageBgm(st, seq, true).catch(() => {});
     }
   } finally {
-    if (bgmLoadingTrackId === trackId) bgmLoadingTrackId = "";
+    if (seq === bgmLoadSeq) bgmLoadingTrackId = "";
   }
 }
 
 // Stage events
 let sseAbort = null;
+const accept = mediaClock();
+let serverBootId = "", leaseEpoch = 0, pageEpoch = 0, pageActive = true;
+let stageClaim = null;
+function releaseOutput(revoke = false) {
+  if (revoke && stageClaim) {
+    fetch("/api/output", {
+      method: "POST", keepalive: true,
+      headers: { Authorization: "Bearer " + stageClaim.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ ...pack(), status: "released", claim: false, force: false }),
+    }).catch(() => {});
+  }
+  clearTimeout(stageClaim?.timer);
+  stageClaim = null;
+  pageEpoch++;
+  sseAbort?.abort();
+  sseAbort = null;
+  stageOwner = false;
+  bgmState = null;
+  dance.sync(null);
+  stopCheck();
+  song.stop();
+  stopBgm();
+  if (rtc || desired) void leave();
+  resumes.clear();
+  updateResume();
+  if (occupiedNotice) occupiedNotice.hidden = false;
+  document.title = t("Vorela · 舞台已被占用");
+}
 function handleStageEvent(msg) {
-  if (!stageOwner || !msg?.event) return;
+  if (!pageActive || !msg || msg.boot_id !== serverBootId) return;
+  if (!Number.isSafeInteger(msg.lease_epoch) || msg.lease_epoch < leaseEpoch) return;
+  if (msg.lease_epoch > leaseEpoch) {
+    if (!accept("lease", msg)) return;
+    const sameLease = stageOwner && msg.stage_client === client && msg.lease_start_epoch === stageClaim.startEpoch;
+    leaseEpoch = msg.lease_epoch;
+    if (!sameLease) {
+      releaseOutput();
+      return;
+    }
+  }
+  if (!stageOwner || msg.event === "stage_release" ||
+      (msg.stage_client !== undefined && msg.stage_client !== client)) return;
   switch (msg.event) {
-    case "song_prepare":
-      prepareSong(msg);
+    case "dance_state":
+      if (accept("dance", msg)) {
+        dance.sync(msg.dance ?? null);
+        if (msg.dance) stopCheck();
+        applyBgmState();
+      }
       break;
+    case "song_prepare":
     case "song_play":
-      playSong(msg);
+      if (accept("song", msg)) song.sync(msg);
       break;
     case "song_stop":
-      stopSong();
-      break;
-    case "song_volume":
-      if (songAudioEl && msg.volume != null) songAudioEl.volume = clampVol(msg.volume);
+      if (accept("song", msg)) song.stop();
       break;
     case "bgm_state":
-      if (msg.bgm) applyBgmState(msg.bgm);
+      if (msg.bgm && accept("bgm", msg)) applyBgmState(msg.bgm);
       break;
   }
 }
-
-async function connectEvents() {
-  if (!token) return;
-  if (sseAbort) {
-    sseAbort.abort();
-    sseAbort = null;
-  }
-  const ctrl = new AbortController();
-  sseAbort = ctrl;
-  while (!ctrl.signal.aborted && token) {
-    try {
-      const r = await fetch("/api/stage/events", {
-        headers: { Authorization: "Bearer " + token },
-        signal: ctrl.signal,
-        cache: "no-store",
-      });
-      if (!r.ok || !r.body) throw Error("sse failed");
-      const reader = r.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-      while (!ctrl.signal.aborted) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf("\n\n")) !== -1) {
-          const block = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          for (const line of block.split("\n")) {
-            if (line.startsWith("data:")) {
-              try {
-                handleStageEvent(JSON.parse(line.slice(5).trim()));
-              } catch {}
-            }
-          }
-        }
-      }
-    } catch {
-      if (ctrl.signal.aborted) break;
-    }
-    await new Promise((res) => setTimeout(res, 1500));
-  }
+function syncMedia(v) {
+  handleStageEvent({ ...v, event: "dance_state" });
+  handleStageEvent({ ...v, ...v.song, event: v.song ? "song_" + v.song.state : "song_stop" });
+  handleStageEvent({ ...v, event: "bgm_state" });
 }
-
-let serverBootId = "";
+function extendLease(claim, sentAt) {
+  const deadline = Math.max(claim.deadline, sentAt + 10000);
+  const remaining = Math.ceil(deadline - performance.now());
+  if (remaining <= 0) {
+    releaseOutput(true);
+    return false;
+  }
+  if (deadline > claim.deadline) {
+    claim.deadline = deadline;
+    clearTimeout(claim.timer);
+    claim.timer = setTimeout(() => {
+      if (stageClaim === claim && claim.deadline === deadline) releaseOutput(true);
+    }, remaining);
+  }
+  return true;
+}
+function acceptHeartbeat(v, request, sentAt) {
+  const claim = stageClaim;
+  if (!claim || request.claim_id !== claim.id) return false;
+  if (!Number.isSafeInteger(v.lease_epoch) || typeof v.owner !== "boolean") return false;
+  if (v.owner) {
+    const start = stageOwner ? claim.startEpoch : v.lease_epoch;
+    if (v.claim_id !== claim.id || v.lease_start_epoch !== start || v.lease_epoch < start) return false;
+    // A renewal confirms the lifetime of this grant independently of its media snapshot.
+    if (stageOwner && !extendLease(claim, sentAt)) return false;
+  }
+  if (v.lease_epoch < leaseEpoch || !accept("lease", v)) return false;
+  leaseEpoch = v.lease_epoch;
+  if (!v.owner) {
+    if (request.force && leaseEpoch !== request.lease_epoch) forceTakeover = true;
+    releaseOutput();
+    return false;
+  }
+  if (stageOwner) return true;
+  if (!extendLease(claim, sentAt)) return false;
+  claim.startEpoch = v.lease_start_epoch;
+  stageOwner = true;
+  return true;
+}
 async function poll() {
-  if (!token || pollBusy) return;
-  pollBusy = true;
+  const page = pageEpoch;
+  if (!token || pollPage === page || !pageActive) return;
+  pollPage = page;
+  const currentPage = () => pageActive && pageEpoch === page;
   try {
     observe();
+    const sentAt = performance.now();
+    if (!stageOwner) stageClaim = { id: crypto.randomUUID(), token, deadline: 0 };
     const reqBody = pack();
     forceTakeover = false;
     const r = await fetch("/api/output", {
       method: "POST",
       headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
       body: JSON.stringify(reqBody),
+      signal: AbortSignal.timeout(4500),
     });
     if (!r.ok) throw Error("output rejected");
     const v = await r.json();
-    if (v.boot_id) {
-      if (serverBootId && serverBootId !== v.boot_id) {
-        location.reload();
-        return;
-      }
-      serverBootId = v.boot_id;
-    }
-    stageOwner = v.owner;
-    dance.sync(stageOwner ? v.dance : null);
-    if (!v.owner) {
-      stopCheck();
-      stopSong();
-      stopBgm();
-      if (rtc || desired) await leave();
-      if (occupiedNotice) occupiedNotice.hidden = false;
-      document.title = "Vorela · 舞台已被占用";
+    if (!currentPage()) return;
+    if (serverBootId && v.boot_id && serverBootId !== v.boot_id) {
+      location.reload();
       return;
     }
+    if (v.boot_id) serverBootId = v.boot_id;
+    if (!acceptHeartbeat(v, reqBody, sentAt)) return;
     if (occupiedNotice) occupiedNotice.hidden = true;
-    document.title = "Vorela · 舞台输出";
-    if (v.bgm) applyBgmState(v.bgm);
-    if (!v.song && (songPlaying || songPlaybackId)) {
-      stopSong();
-    } else if (v.song && v.song.state === "play" && (!songPlaying || songPlaybackId !== v.song.playback_id)) {
-      playSong(v.song);
-    } else if (v.song && v.song.state === "prepare" && songPlaybackId !== v.song.playback_id) {
-      prepareSong(v.song);
+    document.title = t("Vorela · 舞台输出");
+    syncMedia(v);
+    if (!sseAbort) {
+      // The opening snapshot covers media changes made while the claim was in flight.
+      sseAbort = new AbortController();
+      const { signal } = sseAbort;
+      readStageEvents(token, signal, msg => {
+        if (currentPage() && !signal.aborted) handleStageEvent(msg);
+      });
     }
     if (!v.rtc || !v.live_id) {
       if (rtc || desired) await leave();
+      if (!currentPage() || !stageOwner) return;
       probeReceiver();
       caption.textContent = "";
-      audition(danceAudio ? "" : (v.check || ""));
+      audition(dance.active() ? "" : (v.check || ""));
       return;
     }
     if (checkId) stopCheck();
     if (desired && desired !== v.live_id) await leave();
+    if (!currentPage() || !stageOwner) return;
     caption.textContent = v.subtitle || "";
     if (!rtc && !joining) join(v.live_id, v.rtc);
   } catch {
-    if (rtc || desired) await leave();
+    if (currentPage() && !stageOwner && stageClaim) releaseOutput(true);
+    else if (currentPage() && (rtc || desired)) await leave();
   } finally {
-    pollBusy = false;
+    if (pollPage === page) pollPage = null;
   }
 }
 window.addEventListener("pagehide", () => {
-  dance.sync(null);
-  if (!stageOwner) return;
-  fetch("/api/output", {
-    method: "POST",
-    keepalive: true,
-    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-    body: JSON.stringify({ ...pack(), status: "released" }),
-  }).catch(() => {});
+  pageActive = false;
+  releaseOutput(true);
 });
 let pollTimer = 0;
 function startPolling() {
   if (stageNotice) stageNotice.hidden = true;
   document.body.classList.remove("no-token");
+  releaseOutput(true);
   poll();
   if (!pollTimer) pollTimer = setInterval(poll, 1000);
-  connectEvents();
 }
 if (takeoverBtn) {
   takeoverBtn.onclick = () => {
+    releaseOutput(true);
     forceTakeover = true;
     // Unlock audio elements in this tab inside the click gesture.
     for (const el of [bgmAudioEl, songAudioEl]) {
@@ -783,6 +783,7 @@ if (takeoverBtn) {
     poll();
   };
 }
+window.addEventListener("pageshow", () => { if (!pageActive) { pageActive = true; startPolling(); } });
 if (token) {
   startPolling();
 } else if (stageNotice) {

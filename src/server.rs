@@ -48,7 +48,15 @@ async fn guard(State((app, port)): State<(App, u16)>, req: Request, next: Next) 
     } else if req.method() != Method::GET && req.method() != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    let mut r = next.run(req).await;
+    // This guard covers extraction, uploads and all handler-side disk commits,
+    // including GETs that populate caches. Shutdown cancels pending I/O and
+    // drains the guards before transferring ownership of the data directory.
+    let _request = app.http_gate.read().await;
+    let mut r = tokio::select! {
+        biased;
+        _ = app.quit.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        response = next.run(req) => response,
+    };
     let h = r.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
@@ -109,8 +117,20 @@ fn web_assets() -> Router<App> {
             get(|| async { js(include_str!("../web/stage-dance.js")) }),
         )
         .route(
+            "/stage-events.js",
+            get(|| async { js(include_str!("../web/stage-events.js")) }),
+        )
+        .route(
             "/studio-dance.js",
             get(|| async { js(include_str!("../web/studio-dance.js")) }),
+        )
+        .route(
+            "/stage-song.js",
+            get(|| async { js(include_str!("../web/stage-song.js")) }),
+        )
+        .route(
+            "/live-audio.js",
+            get(|| async { js(include_str!("../web/live-audio.js")) }),
         )
         .route(
             "/stage.js",

@@ -15,7 +15,9 @@ pub struct Tone {
 pub async fn send(app: &App, line: &str) -> Result<()> {
     ensure!(lock(&app.run).is_none(), "云端连线时请使用正常播出指令");
     ensure!(
-        now().saturating_sub(lock(&app.screen).seen) < 10_000,
+        lock(&app.screen)
+            .seen
+            .is_some_and(|seen| seen.elapsed() < crate::dance::LEASE),
         "请先打开独立舞台或选中 OBS 场景"
     );
     let settings = app.config();

@@ -56,28 +56,18 @@ pub fn format_gift_summary(cfg: &Settings, gifts: &[PendingGift]) -> String {
     }
 }
 
-pub fn try_buffer_song_gift(
-    run: &Run,
-    author: Option<String>,
-    gift_name: String,
-    count: u32,
-) -> bool {
+pub fn try_buffer_song_gift(run: &Run, gift: &PendingGift) -> bool {
     let mut list = lock(&run.song_gifts);
     if !run.singing.load(Ordering::SeqCst) {
         return false;
     }
-    let add = count.max(1);
     if let Some(existing) = list
         .iter_mut()
-        .find(|g| g.author == author && g.gift_name == gift_name)
+        .find(|g| g.author == gift.author && g.gift_name == gift.gift_name)
     {
-        existing.count = existing.count.saturating_add(add);
+        existing.count = existing.count.saturating_add(gift.count);
     } else if list.len() < 100 {
-        list.push(PendingGift {
-            author,
-            gift_name,
-            count: add,
-        });
+        list.push(gift.clone());
     }
     true
 }
@@ -90,12 +80,14 @@ pub async fn worker(app: App, run: Arc<Run>) {
             biased;
             _ = run.stop.cancelled() => break,
             _ = tick.tick() => {
+                let _admission = crate::media::Media::lock(&app);
                 let (live, pending) = {
                     let v = lock(&app.view);
                     (v.phase == "live", v.pending)
                 };
                 if !live
-                    || pending > 0
+                    || app.is_dancing()
+                    || pending > 0 || lock(&run.dance_gifts).pending() > 0
                     || run.singing.load(Ordering::Relaxed)
                     || run.busy.load(Ordering::Relaxed)
                 {

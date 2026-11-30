@@ -26,11 +26,11 @@ CONTENT = set(u"""
 {name}送的{qty}|热心老板送的{qty}|以及其他{}位送礼物的朋友|问：|问:|答：|答:|即可|都回复|只回复|仅回复
 观众「{name}」说：{}|刚才|你刚|你说的|那你|那这|那换|为什么|接着|真的吗|还有吗|怎么说|展开说说
 不是这个意思|可是|但是|不过|不用回复|不回复|无需回复|不需要回复|不用回|略过|直播已结束|暂未开播|未开播
-神秘人|Vorela · 数字人|Vorela · 舞台输出|macOS 未能打开控制台浏览器|端口 {port} 已被其他程序占用
+神秘人|Vorela · 数字人|macOS 未能打开控制台浏览器|端口 {port} 已被其他程序占用
 同一数据目录已有 Vorela 在运行|无法打开默认浏览器|Vorela 正在 127.0.0.1:{port} 运行
 －小柔演唱|-小柔演唱|—小柔演唱|_小柔演唱|（小柔演唱）|(小柔演唱)|小柔演唱|97云烟成雨|101红豆|2002年的第一场雪
 自然投入地唱歌，神情柔和灵动，随旋律轻轻晃动|唱完歌微笑看向镜头，神态温柔放松
-小明|玫瑰|晚上好呀，唱首歌听听|中文|允许播放
+小明|玫瑰|晚上好呀，唱首歌听听|中文
 """.replace("\n", "|").split("|")) - {""}
 # Shown only as parts of another message, which the check lists instead.
 PARTS = {u"参考图", u"姿态复位", u"形象切换", u"云端操作", u"执行中", u"已完成", u"执行失败", u"操作"}
@@ -87,14 +87,15 @@ def page():
             if not self.skip and CJK.search(text):
                 found.setdefault(text, path)
 
-    for path in ("web/index.html", "web/settings.html"):
+    for path in ("web/index.html", "web/settings.html", "web/stage.html"):
         Page().feed(io.open(path, encoding="utf-8").read())
     return found
 
 
 def scripts():
     found = {}
-    for path in ("web/settings.js", "web/studio.js", "web/online-bgm.js", "web/studio-dance.js"):
+    for path in ("web/settings.js", "web/studio.js", "web/online-bgm.js", "web/studio-dance.js",
+                 "web/stage.js", "web/stage-dance.js", "web/stage-events.js", "web/stage-song.js", "web/live-audio.js"):
         for n, line in enumerate(io.open(path, encoding="utf-8").read().splitlines(), 1):
             if line.strip().startswith("//"):
                 continue

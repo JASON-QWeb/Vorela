@@ -16,6 +16,7 @@ mod proto;
 mod recorded;
 pub mod sign;
 
+use crate::process_group::ProcessGroup;
 use crate::{
     audience::{self, Incoming},
     config,
@@ -31,7 +32,6 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::process::Child;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 /// A gift combo with no update for this long is treated as finished.
@@ -93,11 +93,23 @@ enum Outcome {
 
 /// Keeps one douyinLive connection open for the room in the settings.
 pub async fn run(app: App) {
-    let mut service: Option<(Target, Child)> = None;
+    let mut service: Option<(Target, ProcessGroup)> = None;
     let mut backoff = 0;
     loop {
-        let Some(target) = Target::of(&app) else {
-            stop(&mut service).await;
+        let target = Target::of(&app);
+        if service.as_ref().is_some_and(|(t, _)| {
+            target
+                .as_ref()
+                .is_none_or(|new| t.port != new.port || t.program != new.program)
+        }) && let Err(error) = stop(&mut service).await
+        {
+            status(&app, format!("{error:#}"));
+            if pause(&app, target.as_ref(), Duration::from_secs(3)).await {
+                break;
+            }
+            continue;
+        }
+        let Some(target) = target else {
             status(&app, "");
             backoff = 0;
             if pause(&app, None, Duration::from_secs(3600)).await {
@@ -105,17 +117,15 @@ pub async fn run(app: App) {
             }
             continue;
         };
-        if service
-            .as_ref()
-            .is_some_and(|(t, _)| t.port != target.port || t.program != target.program)
-        {
-            stop(&mut service).await;
-        }
         let outcome = if target.program.is_empty() {
-            stop(&mut service).await;
             live::listen(&app, &target).await
         } else {
-            match start(&app, &target, &mut service).await {
+            let started = tokio::select! {
+                biased;
+                _ = app.quit.cancelled() => break,
+                result = start(&app, &target, &mut service) => result,
+            };
+            match started {
                 Ok(()) => listen(&app, &target).await,
                 Err(e) => Outcome::Failed(e.to_string()),
             }
@@ -150,7 +160,9 @@ pub async fn run(app: App) {
             break;
         }
     }
-    stop(&mut service).await;
+    if let Err(error) = stop(&mut service).await {
+        app.event("抖音弹幕", format!("{error:#}"));
+    }
 }
 
 /// Sleeps up to `limit`, ending early when the settings change. True means quit.
@@ -168,11 +180,12 @@ async fn pause(app: &App, current: Option<&Target>, limit: Duration) -> bool {
     false
 }
 
-async fn stop(service: &mut Option<(Target, Child)>) {
-    if let Some((_, mut child)) = service.take() {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+async fn stop(service: &mut Option<(Target, ProcessGroup)>) -> Result<()> {
+    if let Some((_, child)) = service.as_mut() {
+        child.stop().await.context("无法停止 douyinLive 进程组")?;
+        *service = None;
     }
+    Ok(())
 }
 
 async fn healthy(app: &App, port: u16) -> bool {
@@ -185,7 +198,7 @@ async fn healthy(app: &App, port: u16) -> bool {
 }
 
 /// Makes sure douyinLive answers on the port, starting the configured program if needed.
-async fn start(app: &App, t: &Target, service: &mut Option<(Target, Child)>) -> Result<()> {
+async fn start(app: &App, t: &Target, service: &mut Option<(Target, ProcessGroup)>) -> Result<()> {
     if healthy(app, t.port).await {
         return Ok(());
     }
@@ -195,9 +208,9 @@ async fn start(app: &App, t: &Target, service: &mut Option<(Target, Child)>) -> 
         t.port
     );
     if let Some((_, child)) = service.as_mut()
-        && child.try_wait()?.is_some()
+        && child.status()?.is_some()
     {
-        *service = None;
+        stop(service).await?;
     }
     if service.is_none() {
         let program = PathBuf::from(&t.program);
@@ -209,14 +222,14 @@ async fn start(app: &App, t: &Target, service: &mut Option<(Target, Child)>) -> 
             .open(app.dir.join("douyin.log"))?;
         status(app, "正在启动 douyinLive");
         // douyinLive reads config.yaml from its own folder; the port flag overrides it.
-        let child = tokio::process::Command::new(&program)
+        let mut command = tokio::process::Command::new(&program);
+        command
             .args(["--port", &t.port.to_string()])
             .current_dir(program.parent().unwrap_or(Path::new("/")))
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
+            .stderr(log);
+        let child = ProcessGroup::spawn(&mut command)
             .with_context(|| format!("无法启动 douyinLive：{}", t.program))?;
         *service = Some((t.clone(), child));
     }
@@ -225,9 +238,9 @@ async fn start(app: &App, t: &Target, service: &mut Option<(Target, Child)>) -> 
             return Ok(());
         }
         if let Some((_, child)) = service.as_mut()
-            && let Some(code) = child.try_wait()?
+            && let Some(code) = child.status()?
         {
-            *service = None;
+            stop(service).await?;
             bail!("douyinLive 启动后退出了（{code}），详见数据目录中的 douyin.log");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -238,7 +251,11 @@ async fn start(app: &App, t: &Target, service: &mut Option<(Target, Child)>) -> 
 async fn listen(app: &App, t: &Target) -> Outcome {
     let url = format!("ws://127.0.0.1:{}/ws/{}", t.port, t.room);
     status(app, format!("正在连接直播间 {}", t.room));
-    let mut ws = match tokio::time::timeout(Duration::from_secs(10), connect_async(&url)).await {
+    let handshake = tokio::select! {
+        _ = app.quit.cancelled() => return Outcome::Quit,
+        result = tokio::time::timeout(Duration::from_secs(10), connect_async(&url)) => result,
+    };
+    let mut ws = match handshake {
         Ok(Ok((ws, _))) => ws,
         Ok(Err(e)) => return Outcome::Failed(format!("连不上 douyinLive：{e}")),
         Err(_) => return Outcome::Failed("连接 douyinLive 超时".into()),
@@ -284,7 +301,10 @@ async fn listen(app: &App, t: &Target) -> Outcome {
     for gift in combos.drain() {
         deliver_gift(app, gift);
     }
-    let _ = ws.close(None).await;
+    tokio::select! {
+        _ = app.quit.cancelled() => (),
+        _ = ws.close(None) => (),
+    }
     outcome
 }
 

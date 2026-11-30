@@ -11,6 +11,7 @@ import {
   notify,
   confirmAction,
   setupConfig,
+  pushLiveAudio,
   loadConfig,
   configuration,
   voiceStatus,
@@ -190,6 +191,17 @@ function paintMetrics(v) {
           : "—";
 }
 
+function bgmLabel(v) {
+  if (!v.current_bgm) return t("未播放");
+  if (v.dance) return t("舞蹈播放已自动暂停 · {0}", v.current_bgm);
+  if (!v.output) return t("舞台未打开（请点「打开舞台」）");
+  if (v.singing) return t("唱歌已自动暂停 · {0}", v.current_bgm);
+  if (v.bgm_status === "blocked") return t("请点舞台「允许播放声音」");
+  if (v.bgm_status === "loading") return t("舞台加载中… {0}", v.current_bgm);
+  if (v.bgm_status?.startsWith("error:")) return t("播放失败 · {0}", tr(v.bgm_status.slice(6)));
+  return t(v.bgm_status === "playing" ? "舞台出声中 · {0}" : "等待舞台播放 · {0}", v.current_bgm);
+}
+
 function paint(v) {
   state = v;
   paintOnlineBgm(v);
@@ -200,7 +212,7 @@ function paint(v) {
   el("phase").textContent = names[v.phase] ? t(names[v.phase]) : v.phase;
   el("lamp").className = live ? "live" : busy() || v.phase === "unconfirmed" ? "warn" : "";
   el("start").hidden = busy();
-  el("start").disabled = v.phase === "unconfirmed";
+  el("start").disabled = !configuration || v.phase === "unconfirmed";
   el("stop").hidden = !busy();
   el("stop").disabled = v.phase === "stopping";
   el("send").disabled = !live;
@@ -210,21 +222,7 @@ function paint(v) {
   paintDance(v);
   el("playTrack").disabled = !live || !el("tracks").value;
   el("toggleBgm").textContent = t(v.bgm_playing || v.current_bgm ? "暂停 BGM" : "开启 BGM");
-  el("bgmNow").textContent = !v.current_bgm
-    ? t("未播放")
-    : !v.output
-      ? t("舞台未打开（请点「打开舞台」）")
-      : v.singing
-        ? t("唱歌已自动暂停 · {0}", v.current_bgm)
-        : v.bgm_status === "blocked"
-          ? t("请点舞台「允许播放声音」")
-          : v.bgm_status === "loading"
-            ? t("舞台加载中… {0}", v.current_bgm)
-            : v.bgm_status?.startsWith("error:")
-              ? t("播放失败 · {0}", v.bgm_status.slice(6))
-              : v.bgm_status === "playing"
-                ? t("舞台出声中 · {0}", v.current_bgm)
-                : t("等待舞台播放 · {0}", v.current_bgm);
+  el("bgmNow").textContent = bgmLabel(v);
   el("soundcheck").disabled = !!busy() || !v.output;
   el("message").textContent = tr(v.message);
   el("outputState").textContent = v.output ? tr(v.output) : t("舞台未打开");
@@ -683,35 +681,20 @@ el("bgmTracks").onchange = async () => {
   }
 };
 
-let liveAudioTimer = 0;
-function pushLiveAudio(patch) {
-  if (configuration?.settings) Object.assign(configuration.settings, patch);
-  clearTimeout(liveAudioTimer);
-  liveAudioTimer = setTimeout(async () => {
-    try {
-      await api("/api/audio-live", patch);
-    } catch (e) {
-      notify(e.message);
-    }
-  }, 180);
+function bindVolume(id, field) {
+  el(id).oninput = (e) => {
+    const value = Number(e.target.value);
+    el(id + "Val").textContent = value + "%";
+    pushLiveAudio({ [field]: value });
+  };
 }
-
-el("liveSongVol").oninput = (e) => {
-  const v = Number(e.target.value);
-  el("liveSongVolVal").textContent = v + "%";
-  pushLiveAudio({ song_volume: v });
-};
+bindVolume("liveSongVol", "song_volume");
+bindVolume("liveBgmVol", "bgm_volume");
 
 el("liveSyncOffset").onchange = (e) => {
   const v = Math.max(0, Math.min(4000, Math.round(Number(e.target.value) || 0)));
   e.target.value = v;
   pushLiveAudio({ song_sync_offset_ms: v });
-};
-
-el("liveBgmVol").oninput = (e) => {
-  const v = Number(e.target.value);
-  el("liveBgmVolVal").textContent = v + "%";
-  pushLiveAudio({ bgm_volume: v });
 };
 
 action("removeRef", () => api("/api/command", { kind: "remove_reference" }));
@@ -775,21 +758,22 @@ action("record", async () => {
 });
 
 updateCharCount();
-
+el("start").disabled = true;
 if (!token) {
   notify(t("请从 Vorela 应用打开控制台"));
   el("phase").textContent = t("需要本机授权");
   el("lamp").className = "warn";
-  el("start").disabled = true;
 } else {
-  try {
-    await loadConfig();
-    await loadDances();
-    await loadTracks();
-    await loadBgm();
-    await tick();
-    setInterval(tick, 1200);
-  } catch (e) {
-    notify(e.message);
+  setInterval(tick, 1200);
+  void tick();
+  const errors = [];
+  for (const [name, load] of [
+    [t("设置"), loadConfig], [t("舞蹈视频"), loadDances],
+    [t("演唱曲库"), loadTracks], [t("背景音乐"), loadBgm],
+  ]) {
+    load().catch(error => {
+      errors.push(t("{0}加载失败 · {1}", name, error.message));
+      notify(errors.join("\n"));
+    });
   }
 }

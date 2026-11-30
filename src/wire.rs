@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, watch},
+    sync::watch,
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
@@ -19,10 +19,17 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
+pub mod queue;
+
 pub enum Command {
     Signal(u8, Value),
     Audio(Bytes),
     Line(String, u64),
+    GiftAudio {
+        id: Uuid,
+        bytes: Bytes,
+        last: Option<tokio::sync::oneshot::Sender<()>>,
+    },
 }
 pub struct Packet {
     pub epoch: u64,
@@ -147,8 +154,32 @@ async fn incoming(l: &mut Link, app: &App, m: Message) -> Result<Update> {
         _ => Ok(Update::Other),
     }
 }
-async fn packet(l: &mut Link, app: &App, p: Packet) -> Result<()> {
+async fn packet(l: &mut Link, app: &App, run: &Run, p: Packet) -> Result<()> {
     match p.cmd {
+        Command::GiftAudio { id, bytes, last } => {
+            {
+                let _media = crate::media::Media::lock(app);
+                if *run.epoch.borrow() != p.epoch
+                    || run.stop.is_cancelled()
+                    || !crate::dance::gifts::start_frame(run, id)
+                {
+                    return Ok(());
+                }
+            }
+            let n = bytes.len() as u64;
+            if let Err(error) = l.write(Message::Binary(bytes)).await {
+                crate::dance::gifts::retire_started(app, run);
+                return Err(error);
+            }
+            // No await between the final successful write and retiring the line.
+            if let Some(ack) = last
+                && let Some(line) = crate::dance::gifts::complete(run, id)
+            {
+                app.event("舞后谢礼", line.text);
+                let _ = ack.send(());
+            }
+            lock(&app.view).metrics.pcm_bytes += n;
+        }
         Command::Signal(t, v) => {
             l.signal(t, v).await?;
             if t == 9 {
@@ -171,16 +202,32 @@ async fn packet(l: &mut Link, app: &App, p: Packet) -> Result<()> {
     }
     Ok(())
 }
+async fn send_on_air(l: &mut Link, app: &App, run: &Run, next: Packet) -> Result<Option<Packet>> {
+    let _air = app.on_air.read().await;
+    if next.epoch != *run.epoch.borrow() || run.stop.is_cancelled() {
+        return Ok(None);
+    }
+    if app.is_dancing() {
+        return Ok(Some(next));
+    }
+    packet(l, app, run, next).await?;
+    Ok(None)
+}
+
 pub async fn serve(
     app: &App,
     run: &Arc<Run>,
     id: &str,
     key: &str,
-    rx: &mut mpsc::Receiver<Packet>,
+    rx: &mut queue::Receiver,
 ) -> Result<()> {
-    let mut l = Link::open(id, key).await?;
+    serve_link(Link::open(id, key).await?, app, run, rx).await
+}
+
+async fn serve_link(mut l: Link, app: &App, run: &Run, rx: &mut queue::Receiver) -> Result<()> {
     l.signal(1, json!({"conn_init":{"version":1}})).await?;
     let mut epoch = run.epoch.subscribe();
+    let mut pending: Option<Packet> = None;
     let mut ready = false;
     let mut retry = None;
     let began = Instant::now();
@@ -188,6 +235,7 @@ pub async fn serve(
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let dance_change = app.dance_changed.notified();
         tokio::select! {
             biased;
             _ = run.stop.cancelled() => {
@@ -195,6 +243,7 @@ pub async fn serve(
                 return Ok(());
             }
             _ = epoch.changed() => {
+                pending.take_if(|p| p.epoch != *epoch.borrow());
                 if ready { l.signal(7, json!({})).await?; }
             }
             message = l.ws.next() => {
@@ -224,7 +273,8 @@ pub async fn serve(
                             std::sync::atomic::Ordering::SeqCst,
                             std::sync::atomic::Ordering::Relaxed,
                         );
-                        app.phase("live", "云端会话已就绪");
+                        { let _media = crate::media::Media::lock(app); app.phase("live", "云端会话已就绪"); }
+                        run.thanks_ready.notify_one();
                         app.event("连线", "数字人信令已就绪");
                     }
                     Update::Retry => retry = Some(Instant::now() + Duration::from_secs(1)),
@@ -240,11 +290,11 @@ pub async fn serve(
                     l.signal(1, json!({"conn_init":{"version":1}})).await?;
                 }
             }
-            next = rx.recv(), if ready => {
-                let next = next.context("会话控制通道已关闭")?;
-                if next.epoch == *run.epoch.borrow() {
-                    packet(&mut l, app, next).await?;
-                }
+            _ = dance_change => (),
+            next = async {
+                match pending.take() { Some(p) => Some(p), None => rx.recv().await }
+            }, if ready && !app.is_dancing() => {
+                pending = send_on_air(&mut l, app, run, next.context("会话控制通道已关闭")?).await?;
             }
         }
     }
@@ -256,8 +306,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
 
-    #[tokio::test]
-    async fn replacement_socket_sends_the_interrupt_missed_while_disconnected() -> Result<()> {
+    async fn local_socket() -> Result<(Link, WebSocketStream<TcpStream>)> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let address = listener.local_addr()?;
         let accept = async {
@@ -266,13 +315,19 @@ mod tests {
         };
         let connect = connect_async(format!("ws://{address}"));
         let (server, client) = tokio::join!(accept, connect);
-        let mut server = server?;
-        let mut link = Link {
+        let server = server?;
+        let link = Link {
             ws: client?.0,
             id: Uuid::new_v4().to_string(),
             conn: Uuid::new_v4().to_string(),
             seq: 0,
         };
+        Ok((link, server))
+    }
+
+    #[tokio::test]
+    async fn replacement_socket_sends_the_interrupt_missed_while_disconnected() -> Result<()> {
+        let (mut link, mut server) = local_socket().await?;
         let (epoch, mut initial) = watch::channel(0);
         link.clear_stale_audio(&mut initial).await?;
         assert_eq!(link.seq, 0);
@@ -290,6 +345,275 @@ mod tests {
         assert_eq!(signal["live_id"], link.id);
         assert_eq!(signal["conn_id"], link.conn);
         assert_eq!(signal["payload"], json!({}));
+        Ok(())
+    }
+    async fn dance_stage(
+        app: &App,
+    ) -> Result<(String, Uuid, tokio::task::JoinHandle<std::io::Result<()>>)> {
+        let id = Uuid::new_v4();
+        crate::config::write_json(
+            &app.dir.join("dances.json"),
+            &json!([{"id":id,"title":"Dance","ext":"mp4","duration":3.0}]),
+        )?;
+        {
+            let mut sc = lock(&app.screen);
+            sc.seen = Some(Instant::now());
+            sc.lease = "owning-stage-client".into();
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/api/dances", listener.local_addr()?);
+        let service = tokio::spawn(
+            axum::serve(listener, crate::dance::routes().with_state(app.clone())).into_future(),
+        );
+        Ok((url, id, service))
+    }
+
+    #[tokio::test]
+    async fn action_and_audio_queued_before_dance_wait_at_the_actual_socket() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = crate::state::Inner::new(dir.path().into())?;
+        let (run, mut rx) = Run::new();
+        let (url, id, service) = dance_stage(&app).await?;
+        let (mut link, mut server) = local_socket().await?;
+        run.wire
+            .send(Packet {
+                epoch: 0,
+                cmd: Command::Signal(9, text_msg("wave")),
+            })
+            .await?;
+        run.wire
+            .send(Packet {
+                epoch: 0,
+                cmd: Command::Audio(Bytes::from_static(b"pcm")),
+            })
+            .await?;
+        app.http
+            .post(format!("{url}/{id}"))
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut deferred = Vec::new();
+        for _ in 0..2 {
+            let packet = rx.wire.recv().await.unwrap();
+            deferred.push(send_on_air(&mut link, &app, &run, packet).await?.unwrap());
+        }
+        assert!(
+            timeout(Duration::from_millis(30), server.next())
+                .await
+                .is_err()
+        );
+        let playback = lock(&app.screen).dance.as_ref().unwrap().id;
+        app.http
+            .post(format!("{url}/stop/{playback}"))
+            .send()
+            .await?
+            .error_for_status()?;
+        for p in deferred {
+            assert!(send_on_air(&mut link, &app, &run, p).await?.is_none());
+        }
+        let action = timeout(Duration::from_secs(1), server.next())
+            .await?
+            .unwrap()?;
+        assert_eq!(serde_json::from_str::<Value>(action.to_text()?)?["type"], 9);
+        let audio = timeout(Duration::from_secs(1), server.next())
+            .await?
+            .unwrap()?;
+        assert_eq!(audio.into_data().as_ref(), b"pcm");
+        service.abort();
+        Ok(())
+    }
+    #[tokio::test]
+    async fn interrupt_reclaims_every_wire_slot_before_dance_resumes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = crate::state::Inner::new(dir.path().into())?;
+        let (run, mut rx) = Run::new();
+        *lock(&app.run) = Some(run.clone());
+        let (url, id, http) = dance_stage(&app).await?;
+        app.http
+            .post(format!("{url}/{id}"))
+            .send()
+            .await?
+            .error_for_status()?;
+        let (link, mut peer) = local_socket().await?;
+        let service = tokio::spawn({
+            let (app, run) = (app.clone(), run.clone());
+            async move { serve_link(link, &app, &run, &mut rx.wire).await }
+        });
+        let next_frame = |m: Message| -> Result<Value> { Ok(serde_json::from_str(m.to_text()?)?) };
+        assert_eq!(next_frame(peer.next().await.unwrap()?)?["type"], 1);
+        peer.send(Message::text(
+            json!({"type":2,"payload":{"conn_init_ack":{"success":true}}}).to_string(),
+        ))
+        .await?;
+        timeout(Duration::from_secs(1), async {
+            while lock(&app.view).phase != "live" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        for _ in 0..queue::CAPACITY {
+            crate::session::signal(&app, 9, json!("old"))?;
+        }
+        assert!(crate::session::signal(&app, 9, json!("over capacity")).is_err());
+        let blocked = run.wire.send(Packet {
+            epoch: 0,
+            cmd: Command::Audio(Bytes::from_static(b"old")),
+        });
+        tokio::pin!(blocked);
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+        crate::speech::interrupt(&app)?;
+        for n in 0..queue::CAPACITY {
+            crate::session::signal(&app, 9, json!(n))?;
+        }
+        assert!(blocked.await.is_err());
+        assert_eq!(next_frame(peer.next().await.unwrap()?)?["type"], 7);
+        assert!(
+            timeout(Duration::from_millis(30), peer.next())
+                .await
+                .is_err()
+        );
+        let playback = lock(&app.screen).dance.as_ref().unwrap().id;
+        app.http
+            .post(format!("{url}/stop/{playback}"))
+            .send()
+            .await?
+            .error_for_status()?;
+        for n in 0..queue::CAPACITY {
+            let frame = next_frame(
+                timeout(Duration::from_secs(1), peer.next())
+                    .await?
+                    .unwrap()?,
+            )?;
+            assert_eq!(frame["type"], 9);
+            assert_eq!(frame["payload"], n);
+        }
+        peer.send(Message::text(r#"{"type":6}"#)).await?;
+        timeout(Duration::from_secs(2), service).await???;
+        http.abort();
+        Ok(())
+    }
+
+    async fn buffered_thanks(
+        app: &App,
+        run: &Run,
+        source_id: &str,
+    ) -> Result<crate::dance::gifts::ThankLine> {
+        app.phase("reconnecting", "");
+        crate::audience::receive(
+            app,
+            serde_json::from_value(
+                json!({"id":source_id,"kind":"gift","author":"小明","gift_name":"花"}),
+            )?,
+            "local",
+        )?;
+        app.phase("live", "");
+        let crate::speech::Job::DanceThanks(line) = crate::dance::gifts::offer(app, run).await.job
+        else {
+            panic!("expected buffered gift");
+        };
+        Ok(line)
+    }
+
+    #[tokio::test]
+    async fn reconnect_settles_gifts_at_real_pcm_frame_boundaries() -> Result<()> {
+        for frames_sent in 0..=3 {
+            let dir = tempfile::tempdir()?;
+            let app = crate::state::Inner::new(dir.path().into())?;
+            let (run, mut rx) = Run::new();
+            *lock(&app.run) = Some(run.clone());
+            let line = buffered_thanks(&app, &run, "gift").await?;
+            let (mut link, mut peer) = local_socket().await?;
+            let sender = tokio::spawn({
+                let (app, run) = (app.clone(), run.clone());
+                async move {
+                    crate::speech::stream_thanks_pcm(
+                        &app,
+                        &run,
+                        0,
+                        &mut None,
+                        vec![42; crate::audio::FRAME * 2 + 48].into(),
+                        &line,
+                    )
+                    .await
+                }
+            });
+            send_on_air(&mut link, &app, &run, rx.wire.recv().await.unwrap()).await?;
+            assert!(peer.next().await.unwrap()?.is_text());
+            for index in 0..frames_sent {
+                send_on_air(&mut link, &app, &run, rx.wire.recv().await.unwrap()).await?;
+                assert_eq!(
+                    peer.next().await.unwrap()?.into_data().as_ref(),
+                    vec![42; if index == 2 { 48 } else { crate::audio::FRAME }]
+                );
+            }
+            crate::speech::reset_stream(&app, &run, &mut crate::media::Media::lock(&app));
+            sender.abort();
+            let _ = sender.await;
+            assert_eq!(
+                lock(&run.dance_gifts).pending(),
+                u32::from(frames_sent == 0)
+            );
+            let events = &lock(&app.view).events;
+            assert_eq!(
+                events.iter().filter(|e| e.kind == "舞后谢礼").count(),
+                usize::from(frames_sent != 0)
+            );
+            assert_eq!(
+                events.iter().any(|e| e.text.contains("不再重播")),
+                frames_sent == 1 || frames_sent == 2
+            );
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn failed_final_pcm_write_retires_only_the_uncertain_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = crate::state::Inner::new(dir.path().into())?;
+        let (run, mut rx) = Run::new();
+        *lock(&app.run) = Some(run.clone());
+        let first = buffered_thanks(&app, &run, "one").await?;
+        buffered_thanks(&app, &run, "two").await?;
+        let (mut link, mut peer) = local_socket().await?;
+        let first_id = first.id;
+        let sender = tokio::spawn({
+            let (app, run) = (app.clone(), run.clone());
+            async move {
+                crate::speech::stream_thanks_pcm(
+                    &app,
+                    &run,
+                    0,
+                    &mut None,
+                    vec![1; 48].into(),
+                    &first,
+                )
+                .await
+            }
+        });
+        send_on_air(&mut link, &app, &run, rx.wire.recv().await.unwrap()).await?;
+        assert!(peer.next().await.unwrap()?.is_text());
+        link.ws.close(None).await?;
+        assert!(
+            send_on_air(&mut link, &app, &run, rx.wire.recv().await.unwrap())
+                .await
+                .is_err()
+        );
+        assert!(sender.await?.is_err());
+        crate::speech::reset_stream(&app, &run, &mut crate::media::Media::lock(&app));
+        assert_eq!(lock(&run.dance_gifts).pending(), 1);
+        let crate::speech::Job::DanceThanks(second) =
+            crate::dance::gifts::offer(&app, &run).await.job
+        else {
+            panic!()
+        };
+        assert_ne!(second.id, first_id);
+        assert_eq!(
+            lock(&app.view)
+                .events
+                .iter()
+                .filter(|event| event.text.contains("不再重播"))
+                .count(),
+            1
+        );
         Ok(())
     }
 }
