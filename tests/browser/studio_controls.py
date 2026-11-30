@@ -35,6 +35,7 @@ class StudioControls(unittest.TestCase):
         stack = ExitStack()
         cls.addClassCleanup(stack.close)
         data = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        cls.settings_file = data / "settings.json"
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
         subprocess.run(["cargo", "build", "--locked", "--target-dir", target], cwd=ROOT, check=True)
         server = stack.enter_context(subprocess.Popen(
@@ -131,6 +132,78 @@ class StudioControls(unittest.TestCase):
         with page.expect_request("**/api/preview") as preview:
             page.locator("#audition").click()
         self.assertEqual(preview.value.post_data_json, {"text": text})
+
+    def test_audio_drafts_survive_settings_reload_until_change(self):
+        page = self.page
+        root, token = self.url.split("#")
+        url, headers = root + "api/config", {"Authorization": "Bearer " + token}
+
+        def saved():
+            return page.request.get(url, headers=headers).json()["settings"]
+
+        def patch(fields):
+            self.assertTrue(page.request.patch(url, headers=headers, data=fields).ok)
+
+        initial = saved()
+        changed = ("song_volume", "bgm_volume", "bgm_duck_percent", "song_sync_offset_ms",
+                   "live_platform", "max_minutes", "recording")
+        self.addCleanup(patch, {key: initial[key] for key in changed})
+        patch({"live_platform": "douyin", "song_volume": 36, "bgm_volume": 24})
+        page.reload()
+        for desk_id, key, value in [("liveSongVol", "song_volume", 37), ("liveBgmVol", "bgm_volume", 25)]:
+            slider = page.locator("#" + desk_id)
+            expect(slider).to_have_value(str(value - 1))
+            with page.expect_response("**/api/audio-live") as committed:
+                slider.press("ArrowRight")
+            self.assertTrue(committed.value.ok)
+            expect(page.locator(f"[name={key}]")).to_have_value(str(value))
+            self.assertEqual(saved()[key], value)
+        held = []
+        page.route("**/api/config", lambda r: held.append(r) if r.request.method == "PATCH" else r.continue_())
+        writes = []
+        page.on("request", lambda r: writes.append(r.post_data_json) if r.url.endswith("/api/audio-live") else None)
+
+        for key, field_id, raw, desk_id in [
+            ("song_volume", None, "47", "liveSongVol"),
+            ("bgm_volume", None, "048", "liveBgmVol"),
+            ("bgm_duck_percent", None, "039", None),
+            ("song_sync_offset_ms", None, "0950", "liveSyncOffset"),
+            ("song_sync_offset_ms", "liveSyncOffset", "01050", "liveSyncOffset"),
+        ]:
+            with self.subTest(field=field_id or key):
+                previous = saved()
+                page.get_by_role("button", name="设置", exact=True).click()
+                minutes = previous["max_minutes"] + 1
+                page.locator("[name=max_minutes]").fill(str(minutes))
+                with page.expect_request(lambda r: r.url.endswith("/api/config") and r.method == "PATCH"):
+                    page.locator("#save").click()
+                route = held.pop()
+                self.assertEqual(route.request.post_data_json, {"max_minutes": minutes})
+                response = route.fetch()
+                self.assertTrue(response.ok)
+                if field_id:
+                    page.get_by_role("button", name="直播台", exact=True).click()
+                field = page.locator("#" + field_id if field_id else f"[name={key}]")
+                writes.clear()
+                field.fill(raw)
+                recording = not previous["recording"]
+                patch({"recording": recording})
+                route.fulfill(response=response)
+                expect(page.locator("#save")).not_to_have_attribute("aria-busy", "true")
+                expect(field).to_be_focused()
+                self.assertEqual(field.input_value(), raw)
+                self.assertEqual(page.locator("[name=recording]").is_checked(), recording)
+                self.assertEqual(saved()[key], previous[key])
+                self.assertEqual(writes, [])
+                with page.expect_response("**/api/audio-live") as committed:
+                    field.press("Tab")
+                self.assertTrue(committed.value.ok)
+                self.assertEqual(writes, [{key: int(raw)}])
+                self.assertEqual(saved()[key], int(raw))
+                self.assertEqual(json.loads(self.settings_file.read_text())[key], int(raw))
+                expect(page.locator(f"[name={key}]")).to_have_value(str(int(raw)))
+                if desk_id:
+                    expect(page.locator("#" + desk_id)).to_have_value(str(int(raw)))
 
     def test_audience_reply_preview_keeps_viewer_after_correcting_unicode_draft(self):
         page = self.page

@@ -102,6 +102,7 @@ export function confirmAction(title, desc, verb) {
 }
 export let configuration;
 const formBaseline = new Map();
+const liveNumberDrafts = new Set();
 function displayedValue(field) {
   return field.type === "checkbox" ? field.checked : String(field.value);
 }
@@ -110,6 +111,11 @@ function fillSettings(fields) {
   for (const [key, value] of Object.entries(fields)) {
     const field = form.elements.namedItem(key);
     if (field?.name !== key) continue;
+    if (liveNumberDrafts.has(key)) {
+      // These settings are integers. Refresh their baseline without assigning to a native edit in progress.
+      formBaseline.set(key, String(value));
+      continue;
+    }
     if (field.type === "checkbox") field.checked = value;
     else field.value = Array.isArray(value) ? value.join("\n") : value;
     // Browsers normalize some assignments, including CRLF in a textarea.
@@ -129,10 +135,13 @@ const liveAudio = liveAudioSaver({
     node.textContent = error ? t("直播调控或音频设置尚未保存 · {0}", error.message) : "";
   },
 });
-export const pushLiveAudio = patch => liveAudio.push(patch);
+export function pushLiveAudio(patch) {
+  for (const key of Object.keys(patch)) liveNumberDrafts.delete(key);
+  liveAudio.push(patch);
+}
 let dirty = false;
 /** The settings form has edits that were not saved. */
-export const settingsDirty = () => dirty || liveAudio.hasPending();
+export const settingsDirty = () => dirty || liveNumberDrafts.size > 0 || liveAudio.hasPending();
 let onUpdate = () => {};
 let onLiveUpdate = () => {};
 const promptDocs = new Map();
@@ -495,7 +504,14 @@ export function setupConfig(updated, liveUpdated = () => {}) {
   onLiveUpdate = liveUpdated;
   el("settings").addEventListener("submit", (e) => e.preventDefault());
   el("settings").addEventListener("input", ({ target }) => {
-    if (!liveAudio.supports(target.name) || !target.validity.valid) dirty = true;
+    if (target.type === "number" && liveAudio.supports(target.name)) liveNumberDrafts.add(target.name);
+    else if (!liveAudio.supports(target.name) || !target.validity.valid) dirty = true;
+  });
+  el("settings").addEventListener("focusout", ({ target }) => {
+    // Returning to the original value can end a native edit without a change event.
+    if (configuration && target.validity?.valid && liveNumberDrafts.delete(target.name)) {
+      target.value = configuration.settings[target.name];
+    }
   });
   el("settings").addEventListener("change", ({ target }) => {
     if (!configuration || !liveAudio.supports(target.name) || !target.validity.valid) return;
