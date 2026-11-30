@@ -26,7 +26,8 @@ async function desk(t) {
     el("modes").append(modes[mode]);
   }
   const state = { phase: "idle", boot_id: "desk", events_seq: 0, metrics: {}, events: [], bgm_requests: [] };
-  const settings = { live_language: "zh" }, commands = [], initialConfig = Promise.withResolvers();
+  const settings = { live_language: "zh" }, commands = [], previews = [], initialConfig = Promise.withResolvers();
+  el("audio").play = async () => {};
   let tick, commandResponse;
   t.mock.timers.enable({ apis: ["setTimeout"] });
   t.mock.method(globalThis, "setInterval", fn => { tick = fn; return 1; });
@@ -38,6 +39,9 @@ async function desk(t) {
         await initialConfig.promise;
         return Response.json({ settings, keys: {} });
       case "/api/tracks": case "/api/dances": case "/api/bgm": return Response.json([]);
+      case "/api/preview/reply": case "/api/preview":
+        previews.push({ path, ...JSON.parse(options.body) });
+        return new Response(null, { headers: { "Content-Type": "audio/wav" } });
       case "/api/command":
         commands.push(JSON.parse(options.body));
         return commandResponse ?? Response.json({ ok: true });
@@ -47,7 +51,7 @@ async function desk(t) {
   await import("../web/studio.js");
   await turn();
   return {
-    el, state, settings, commands, modes, tick, initialConfig,
+    el, state, settings, commands, previews, modes, tick, initialConfig,
     async show(events) { state.events = events; state.events_seq++; await tick(); },
     buttons: (index = 0) => el("audienceFeed").children[index].children.at(-1).children,
     setMode: mode => el("modes").dispatch("click", { target: { closest: () => modes[mode] } }),
@@ -164,6 +168,76 @@ async function draftRace(ui) {
   assert.deepEqual(commands.at(-1), { kind: "reply", text: right.raw_text });
 }
 
+async function shiftedRow(ui) {
+  const older = chat(70, "小安", "好呀"), first = chat(71, "阿青", "你好"), next = chat(72, "小雨", "晚安");
+  const count = ui.commands.length;
+  const clickAt = (row, y, at) => ui.buttons(row)[0].dispatch("click", {
+    detail: 1, clientX: 105, clientY: y, timeStamp: at,
+  });
+  await ui.show([older, first]);
+  await clickAt(0, 40, 1000);
+  await ui.show([older, first, next]);
+  await clickAt(0, 40, 1017); // Chromium resets the click count when the button under the pointer changes.
+  await clickAt(0, 41, 1034);
+  assert.deepEqual(ui.commands.slice(count).map(c => c.viewer), [first.author]);
+  await ui.endGesture();
+  await clickAt(0, 40, 2000);
+  await clickAt(2, 120, 2017); // Moving to a different row starts a distinct gesture.
+  assert.deepEqual(ui.commands.slice(count).map(c => c.viewer), [first.author, next.author, older.author]);
+}
+
+async function replyAudition(ui) {
+  const { el, commands, previews } = ui, row = chat(73, "小雨", "能再唱一首吗");
+  const text = "🎵".repeat(600), count = commands.length;
+  await ui.show([row]);
+  await ui.buttons()[1].click();
+  await ui.edit("", { inputType: "deleteContentBackward" });
+  await ui.edit(text, { inputType: "insertText" });
+  await el("audition").click();
+  assert.deepEqual(previews.at(-1), { path: "/api/preview/reply", text, viewer: row.author });
+  assert.equal(commands.length, count);
+  assert.equal(el("line").value, text);
+  await el("send").click();
+  assert.deepEqual(commands.at(-1), { kind: "reply", text, viewer: row.author });
+  await ui.edit("下一条");
+  await el("audition").click();
+  assert.deepEqual(previews.at(-1), { path: "/api/preview/reply", text: "下一条" });
+  await ui.buttons()[1].click();
+  await ui.setMode("say");
+  await el("audition").click();
+  assert.deepEqual(previews.at(-1), { path: "/api/preview", text: row.raw_text });
+}
+
+async function imeShortcut(ui) {
+  const { el, commands } = ui, line = el("line"), count = commands.length;
+  const shortcut = async flags => {
+    await line.dispatch("keydown", { key: "Enter", ctrlKey: true, ...flags });
+    await turn();
+  };
+  const row = chat(74, "小雨", "你好");
+  await ui.show([row]);
+  await ui.buttons()[1].click();
+  await line.dispatch("compositionstart");
+  await ui.edit("候选", { isComposing: true });
+  await shortcut({ isComposing: true });
+  await shortcut({ isComposing: false }); // The composition session is still open.
+  assert.equal(commands.length, count);
+  assert.equal(line.value, "候选");
+  await line.dispatch("compositionend");
+  await shortcut({ isComposing: true });
+  await shortcut({ keyCode: 229 });
+  await shortcut({ repeat: true });
+  assert.equal(commands.length, count);
+  assert.equal(line.value, "候选");
+  for (const flags of [{}, { ctrlKey: false, metaKey: true }]) {
+    await ui.buttons()[1].click();
+    await shortcut(flags);
+    assert.deepEqual(commands.at(-1), { kind: "reply", text: row.raw_text, viewer: row.author });
+    assert.equal(line.value, "");
+  }
+  assert.equal(commands.length, count + 2);
+}
+
 async function unicodeDraft(ui) {
   const { el, buttons, commands } = ui;
   const emoji = "😀".repeat(600), row = chat(5, "小青", emoji);
@@ -251,7 +325,10 @@ test("the studio routes audience actions through the command API and the editabl
   await turn();
   ui.state.phase = "live";
   await t.test("fast clicks and feed repaints queue one reply per gesture and row", () => doubleClick(ui));
+  await t.test("a feed prepend cannot retarget a second pointer click to another viewer", () => shiftedRow(ui));
   await t.test("late acknowledgments preserve the latest draft and viewer", () => draftRace(ui));
+  await t.test("audition and send keep the viewer when the entire prefilled reply is rewritten", () => replyAudition(ui));
+  await t.test("composition, key code 229 and key repeats do not submit a draft", () => imeShortcut(ui));
   await t.test("prefill, manual input and one-click replies use Unicode code points", () => unicodeDraft(ui));
   await t.test("gift actions preserve separators and counts and use the stream language", () => giftMetadata(ui));
   await t.test("legacy rows work with just kind, display text and timestamp", () => legacyEvents(ui));

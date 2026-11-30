@@ -25,6 +25,7 @@ import {
 
 let mode = "say",
   replyViewer,
+  composing = false,
   draftRevision = 0,
   state,
   avatarUrl = "",
@@ -64,7 +65,6 @@ function updateDraft(event) {
     line.setRangeText("", start, start + excess.length, "end");
     characters.length = LINE_LIMIT;
   }
-  if (!event?.isComposing && !line.value.trim()) replyViewer = undefined;
   el("charCount").textContent = characters.length + " / " + LINE_LIMIT;
 }
 
@@ -397,8 +397,14 @@ for (const button of quickActions) {
 }
 
 el("line").addEventListener("input", updateDraft);
-el("line").addEventListener("compositionstart", () => { draftRevision++; });
-el("line").addEventListener("compositionend", updateDraft);
+el("line").addEventListener("compositionstart", () => {
+  composing = true;
+  draftRevision++;
+});
+el("line").addEventListener("compositionend", event => {
+  composing = false;
+  updateDraft(event);
+});
 
 action("send", async () => {
   const text = el("line").value.trim();
@@ -406,6 +412,7 @@ action("send", async () => {
   const sentRevision = draftRevision;
   await api("/api/command", { kind: mode, text, viewer: replyViewer });
   if (sentRevision === draftRevision) {
+    replyViewer = undefined;
     el("line").value = "";
     updateDraft();
   }
@@ -413,9 +420,10 @@ action("send", async () => {
 });
 
 el("line").onkeydown = (e) => {
+  if (composing || e.isComposing || e.keyCode === 229) return;
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
     e.preventDefault();
-    el("send").click();
+    if (!e.repeat) el("send").click();
   }
 };
 
@@ -441,7 +449,7 @@ action("audition", async () => {
     const r = await request(mode === "reply" ? "/api/preview/reply" : "/api/preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, viewer: replyViewer }),
     });
     if (audioUrl) URL.revokeObjectURL(audioUrl);
     audioUrl = URL.createObjectURL(await r.blob());

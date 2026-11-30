@@ -3,6 +3,7 @@ import { inLanguage, lang, t, tr } from "./i18n.js";
 
 export const LINE_LIMIT = 600;
 const DOUBLE_CLICK_MS = 600;
+const DOUBLE_CLICK_RADIUS_PX = 4;
 const rowFields = ["seq", "at", "kind", "text", "author", "raw_text", "gift_name", "gift_count"];
 const isAudienceRow = row => /·(?:弹幕|礼物)$/.test(row.kind);
 const isGift = row => /·礼物$/.test(row.kind);
@@ -37,15 +38,15 @@ function paintFeed(list, events, emptyLabel, actions) {
   }
 }
 
-function rowActions(row, reply, fill, prefill) {
+function rowActions(row, reply, fill, prefill, repeatedClick) {
   const group = document.createElement("div");
   group.className = "feed-actions";
   reply.type = fill.type = "button";
   reply.className = fill.className = "btn-chip";
   reply.textContent = t("AI 回复");
   fill.textContent = t("填入");
-  fill.onclick = () => {
-    if (fill.disabled) return;
+  fill.onclick = click => {
+    if (fill.disabled || repeatedClick(click)) return;
     if (isGift(row)) prefill("say", giftDraft(row));
     else prefill("reply", row.raw_text ?? row.text, row.author);
   };
@@ -56,6 +57,19 @@ function rowActions(row, reply, fill, prefill) {
 export function audienceFeed(prefill) {
   const locked = new Set();
   let live = false, configured = false, eventsStamp, audienceRows, buttons = [];
+  let lastPointerClick;
+
+  function repeatedClick(click, key) {
+    if (!click.detail) return false; // Keyboard activation has no pointer position.
+    if (click.detail > 1) return true;
+    const { clientX: x, clientY: y, timeStamp: at } = click;
+    const previous = lastPointerClick;
+    // A repaint can put another viewer under the pointer and reset Chromium's click count.
+    if (previous && previous.key !== key && at - previous.at < DOUBLE_CLICK_MS &&
+      Math.hypot(x - previous.x, y - previous.y) <= DOUBLE_CLICK_RADIUS_PX) return true;
+    lastPointerClick = { x, y, at, key };
+    return false;
+  }
 
   function syncButtons() {
     for (const { reply, fill, gift, key } of buttons) {
@@ -65,7 +79,7 @@ export function audienceFeed(prefill) {
   }
 
   async function sendReply(row, key, click) {
-    if (click.detail > 1 || click.currentTarget.disabled || locked.has(key)) return;
+    if (click.currentTarget.disabled || locked.has(key) || repeatedClick(click, key)) return;
     locked.add(key);
     syncButtons();
     // A local POST can finish between the two clicks of a single gesture.
@@ -109,7 +123,7 @@ export function audienceFeed(prefill) {
       const reply = document.createElement("button"), fill = document.createElement("button");
       buttons.push({ reply, fill, gift: isGift(row), key });
       action(reply, click => sendReply(row, key, click));
-      return rowActions(row, reply, fill, prefill);
+      return rowActions(row, reply, fill, prefill, click => repeatedClick(click, key));
     });
     syncButtons();
   };
