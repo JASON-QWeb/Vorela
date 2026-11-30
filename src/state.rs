@@ -59,6 +59,7 @@ pub struct View {
     pub started: u64,
     pub ended: u64,
     pub subtitle: String,
+    pub subtitle_id: Option<uuid::Uuid>,
     pub subtitle_until: u64,
     #[serde(skip)]
     pub(crate) subtitle_deadline: Option<Instant>,
@@ -80,9 +81,15 @@ pub struct View {
 }
 impl View {
     pub fn set_subtitle(&mut self, text: String, ms: u64) {
-        self.subtitle_until = if text.is_empty() { 0 } else { now() + ms };
-        self.subtitle_deadline =
-            (!text.is_empty()).then(|| Instant::now() + std::time::Duration::from_millis(ms));
+        if text.is_empty() {
+            self.subtitle_id = None;
+            self.subtitle_until = 0;
+            self.subtitle_deadline = None;
+        } else {
+            self.subtitle_id = Some(uuid::Uuid::new_v4());
+            self.subtitle_until = now() + ms;
+            self.subtitle_deadline = Some(Instant::now() + std::time::Duration::from_millis(ms));
+        }
         self.subtitle = text;
     }
 

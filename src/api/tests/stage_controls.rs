@@ -274,6 +274,85 @@ async fn live_caption_opt_in_and_stale_settings_edits_preserve_the_committed_pre
 }
 
 #[tokio::test(start_paused = true)]
+async fn caption_publication_survives_snapshots_and_changes_on_republish_or_restart() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let room = || -> Result<App> {
+        let app = Inner::new(dir.path().into())?;
+        lock(&app.conf).subtitles = true;
+        {
+            let mut view = lock(&app.view);
+            view.phase = "live".into();
+            view.live_id = "room".into();
+        }
+        Ok(app)
+    };
+    let publish = |app: &App, text: &str, ms| {
+        let mut media = Media::lock(app);
+        lock(&app.view).set_subtitle(text.into(), ms);
+        media.changed(&[Part::Subtitle]);
+    };
+
+    let app = room()?;
+    publish(&app, "same words", 2100);
+    let first = heartbeat(&app)?;
+    let first_id = first["subtitle_id"].as_str().expect("published caption ID");
+    assert_eq!(first["subtitle_deadline_ms"], 2100);
+    assert_eq!(status(State(app.clone())).await["subtitle_id"], first_id);
+    let mut events = stage_events(State(app.clone()))
+        .await
+        .into_body()
+        .into_data_stream();
+    for _ in 0..3 {
+        next_event(&mut events).await;
+    }
+    assert_eq!(next_event(&mut events).await["subtitle_id"], first_id);
+
+    Media::lock(&app).changed(&[Part::Bgm]);
+    assert_eq!(next_event(&mut events).await["event"], "bgm_state");
+    let updated = heartbeat(&app)?;
+    assert!(updated["media_version"].as_u64() > first["media_version"].as_u64());
+    assert_eq!(updated["subtitle_id"], first_id);
+
+    tokio::time::advance(Duration::from_millis(1400)).await;
+    publish(&app, "", 0);
+    let clear = next_event(&mut events).await;
+    assert_eq!(clear["event"], "subtitle_state");
+    assert_eq!(clear["subtitle"], "");
+    assert!(clear["subtitle_id"].is_null());
+    publish(&app, "same words", 700);
+    let second = next_event(&mut events).await;
+    let second_id = second["subtitle_id"]
+        .as_str()
+        .expect("republished caption ID");
+    assert_ne!(second_id, first_id);
+    assert_eq!(second["subtitle"], first["subtitle"]);
+    assert_eq!(
+        second["subtitle_deadline_ms"],
+        first["subtitle_deadline_ms"]
+    );
+    assert_eq!(second["subtitle_ttl_ms"], 700);
+    assert_eq!(heartbeat(&app)?["subtitle_id"], second_id);
+    assert_eq!(
+        stage_subscription(&app).0.back().unwrap()["subtitle_id"],
+        second_id
+    );
+
+    drop(events);
+    drop(app);
+    let restarted = room()?;
+    publish(&restarted, "same words", 2100);
+    let after = heartbeat(&restarted)?;
+    assert_ne!(after["boot_id"], first["boot_id"]);
+    assert_eq!(after["subtitle_deadline_ms"], first["subtitle_deadline_ms"]);
+    let after_id = after["subtitle_id"]
+        .as_str()
+        .expect("new instance caption ID");
+    assert!(after_id != first_id && after_id != second_id);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn fresh_and_lagged_stage_subscriptions_expire_the_line_at_its_original_server_deadline()
 -> Result<()> {
     let dir = tempfile::tempdir()?;

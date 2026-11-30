@@ -36,6 +36,7 @@ pub fn with_subtitle(app: &App, mut message: Value) -> Value {
     };
     message["live_id"] = view.live_id.as_str().into();
     message["subtitle"] = if ttl > 0 { view.subtitle.as_str() } else { "" }.into();
+    message["subtitle_id"] = json!(view.subtitle_id.filter(|_| ttl > 0));
     message["subtitle_until"] = if ttl > 0 { view.subtitle_until } else { 0 }.into();
     message["subtitle_ttl_ms"] = ttl.into();
     message["subtitle_deadline_ms"] = if ttl > 0 {
