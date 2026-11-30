@@ -1,4 +1,7 @@
 //! Ownership of a local service includes subprocesses spawned by its launcher.
+mod listener;
+pub use listener::LoopbackListener;
+
 use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus, time::Duration};
 use tokio::{
     process::{Child, Command},
@@ -84,12 +87,13 @@ impl ProcessGroup {
         Ok(())
     }
 
-    fn terminated(&self) -> io::Result<bool> {
-        if self.status()?.is_none() {
-            return Ok(false);
-        }
+    /// An exited launcher can still own live descendants.
+    pub fn finished_status(&self) -> io::Result<Option<ExitStatus>> {
+        let Some(status) = self.status()? else {
+            return Ok(None);
+        };
         let pgid = self.pgid.expect("observed leader");
-        only_leader_left(pgid, &mut [0; 16])
+        Ok(only_leader_left(pgid, &mut [0; 16])?.then_some(status))
     }
 
     pub async fn stop(&mut self) -> io::Result<()> {
@@ -103,16 +107,26 @@ impl ProcessGroup {
         }
         let kill_at = Instant::now() + term;
         let deadline = kill_at + kill;
-        self.signal(libc::SIGTERM)?;
+        let mut sent_term = false;
         loop {
-            if self.terminated()? && self.leader.try_wait()?.is_some() {
+            if self.finished_status()?.is_some() && self.leader.try_wait()?.is_some() {
                 // No suspension between reaping the leader and retiring its numeric PGID.
                 self.pgid = None;
                 return Ok(());
             }
             let now = Instant::now();
-            if now >= kill_at {
-                self.signal(libc::SIGKILL)?;
+            if now >= kill_at || !sent_term {
+                let signal = if now >= kill_at {
+                    libc::SIGKILL
+                } else {
+                    libc::SIGTERM
+                };
+                match self.signal(signal) {
+                    Ok(()) => sent_term = true,
+                    // Darwin may reject another signal after SIGKILL but before waitid sees the exit.
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied && now < deadline => (),
+                    Err(e) => return Err(e),
+                }
             }
             if now >= deadline {
                 return Err(io::Error::new(

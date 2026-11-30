@@ -2,6 +2,37 @@ use super::*;
 use crate::state::{Inner, StageSong};
 use std::time::Duration;
 
+mod model_services;
+
+struct TestApi {
+    base: String,
+    client: reqwest::Client,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl TestApi {
+    async fn start(app: &App) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let router = crate::server::router(app.clone(), port);
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        Ok(Self {
+            base: format!("http://127.0.0.1:{port}"),
+            client: reqwest::Client::builder().no_proxy().build()?,
+            server,
+        })
+    }
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.client.request(method, format!("{}{path}", self.base))
+    }
+}
+
+impl Drop for TestApi {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
 #[tokio::test]
 async fn avatar_io_preserves_image_bytes_and_respects_directory_handoff() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -626,7 +657,7 @@ async fn cancelling_a_model_stop_request_leaves_the_process_owned_until_shutdown
         "-c",
         r#"trap '' TERM; /bin/sleep 60 & echo $! > child; wait"#,
     ]);
-    *app.voice_process.lock().await =
+    *app.voice_service.process.lock().await =
         Some(crate::process_group::ProcessGroup::spawn(&mut command)?);
     let pid = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -655,7 +686,7 @@ async fn cancelling_a_model_stop_request_leaves_the_process_owned_until_shutdown
             .send(),
     );
     tokio::time::timeout(Duration::from_secs(2), async {
-        while app.voice_process.try_lock().is_ok() {
+        while app.voice_service.process.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
     })
@@ -663,9 +694,9 @@ async fn cancelling_a_model_stop_request_leaves_the_process_owned_until_shutdown
     app.quit.cancel();
     assert_eq!(request.await??.status().as_u16(), 503);
     assert_eq!(app.config().live_language, old);
-    assert!(app.voice_process.lock().await.is_some());
+    assert!(app.voice_service.process.lock().await.is_some());
     services::ModelService::Voice.stop(&app).await?;
-    assert!(app.voice_process.lock().await.is_none());
+    assert!(app.voice_service.process.lock().await.is_none());
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),

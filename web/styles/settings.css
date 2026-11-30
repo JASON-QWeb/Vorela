@@ -496,3 +496,5 @@ input[type="file"]::file-selector-button:hover {
 .data-dir span {
   overflow-wrap: anywhere;
 }
+
+.service-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
