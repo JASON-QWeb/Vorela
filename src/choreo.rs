@@ -51,7 +51,7 @@ fn try_action(app: &App, run: &Run, next: usize) -> bool {
     let line = &config.actions[next % config.actions.len()];
     let packet = Packet {
         epoch: *run.epoch.borrow(),
-        cmd: Command::Signal(9, wire::text_msg(line)),
+        cmd: Command::ChoreoAction(run.choreo.subscribe(), wire::text_msg(line)),
     };
     if run.wire.try_send(packet).is_err() {
         return false;
@@ -138,7 +138,7 @@ mod tests {
             let start = now();
             let packet = rx.wire.recv().await.unwrap();
             assert!(
-                matches!(packet.cmd, Command::Signal(9, body) if body["text_msg"]["content"] == expected)
+                matches!(packet.cmd, Command::ChoreoAction(_, body) if body["text_msg"]["content"] == expected)
             );
             assert!(run.next_action.load(Ordering::Relaxed) >= start + 7000);
             assert!(

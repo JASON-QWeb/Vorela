@@ -1,4 +1,4 @@
-use super::{Api, S, ok, save_settings, settings, update};
+use super::{Api, S, ok, save_settings, settings};
 use crate::{
     config,
     media::{Media, Part},
@@ -8,6 +8,8 @@ use anyhow::Context;
 use axum::{
     Json, Router,
     extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -23,37 +25,88 @@ pub(super) fn routes() -> Router<App> {
         .route("/api/live-controls", post(live_controls))
 }
 
+#[derive(Deserialize)]
+#[serde(try_from = "Map<String, Value>")]
+struct Replacement {
+    revision: Option<Value>,
+    settings: config::Settings,
+}
+
+impl TryFrom<Map<String, Value>> for Replacement {
+    type Error = serde_json::Error;
+    fn try_from(mut fields: Map<String, Value>) -> Result<Self, Self::Error> {
+        let revision = fields.remove("revision");
+        let settings = serde_json::from_value(Value::Object(fields))?;
+        Ok(Self { revision, settings })
+    }
+}
+
+async fn update(State(app): S, Json(replacement): Json<Replacement>) -> Api<Response> {
+    let _g = app.gate.lock().await;
+    if let Some(revision) = replacement.revision
+        && revision != app.settings_revision()
+    {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"设置已在其他窗口更改，请重新加载后再保存"})),
+        )
+            .into_response());
+    }
+    Ok(
+        save_settings(&app, &app.config(), replacement.settings, true)
+            .await?
+            .into_response(),
+    )
+}
+
 async fn patch_settings(State(app): S, Json(fields): Json<Map<String, Value>>) -> Api<Json<Value>> {
     let _g = app.gate.lock().await;
     let previous = app.config();
     let mut full = json!(&previous);
+    let subtitle_edit = fields.contains_key("subtitles");
     for (key, value) in fields {
         full[key] = value;
     }
     let cfg = serde_json::from_value(full).context("设置字段无效")?;
-    save_settings(&app, &previous, cfg).await
+    save_settings(&app, &previous, cfg, subtitle_edit).await
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveControlsUpdate {
     subtitles: Option<bool>,
+    subtitle_revision: Option<Value>,
+    edit_id: Option<uuid::Uuid>,
 }
 
-async fn live_controls(State(app): S, Json(q): Json<LiveControlsUpdate>) -> Api<Json<Value>> {
+async fn live_controls(State(app): S, Json(q): Json<LiveControlsUpdate>) -> Api<Response> {
     let _g = app.gate.lock().await;
     let mut cfg = app.config();
-    if let Some(enabled) = q.subtitles
-        && cfg.subtitles != enabled
-    {
+    if let Some(enabled) = q.subtitles {
+        if q.subtitle_revision
+            .is_some_and(|revision| revision != app.subtitle_revision())
+        {
+            return Ok((StatusCode::CONFLICT, Json(json!({
+                "error":"字幕设置已在其他窗口更改", "subtitles":cfg.subtitles, "subtitle_revision":app.subtitle_revision()
+            }))).into_response());
+        }
+        let changed = cfg.subtitles != enabled;
         cfg.subtitles = enabled;
-        cfg.validate()?;
-        config::write_json(&app.dir.join("settings.json"), &cfg)?;
+        if changed {
+            cfg.validate()?;
+            config::write_json(&app.dir.join("settings.json"), &cfg)?;
+        }
         let mut media = Media::lock(&app);
-        app.set_config(cfg);
-        media.changed(&[Part::Subtitle]);
+        app.commit_config(cfg, Some(q.edit_id.unwrap_or_else(uuid::Uuid::new_v4)));
+        if changed {
+            media.changed(&[Part::Subtitle]);
+        }
+        return Ok(Json(
+            json!({"ok":true,"subtitles":enabled,"subtitle_revision":app.subtitle_revision()}),
+        )
+        .into_response());
     }
-    Ok(ok())
+    Ok(ok().into_response())
 }
 
 #[derive(Deserialize)]

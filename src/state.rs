@@ -87,13 +87,10 @@ impl View {
     }
 
     pub fn subtitle_ttl_ms(&self) -> u64 {
-        // The wall-clock deadline travels with buffered Stage messages. The server's
-        // monotonic deadline also expires a line if the system clock moves backwards.
         self.subtitle_deadline.map_or(0, |deadline| {
-            (deadline
+            deadline
                 .saturating_duration_since(Instant::now())
-                .as_millis() as u64)
-                .min(self.subtitle_until.saturating_sub(now()))
+                .as_millis() as u64
         })
     }
 
@@ -243,6 +240,7 @@ pub struct Inner {
     pub tokens: Tokens,
     pub conf: Mutex<Settings>,
     pub config_changed: tokio::sync::watch::Sender<u64>,
+    subtitle_revision: Mutex<(u64, Option<uuid::Uuid>)>,
     pub prompts: prompt_store::Store,
     pub view: Mutex<View>,
     pub screen: Mutex<Screen>,
@@ -268,6 +266,7 @@ pub struct Inner {
     pub on_air: tokio::sync::RwLock<()>,
     pub dance_changed: tokio::sync::Notify,
     pub boot_id: String,
+    pub boot_time: Instant,
 }
 pub type App = Arc<Inner>;
 impl Inner {
@@ -290,6 +289,7 @@ impl Inner {
         Ok(Arc::new(Self {
             conf: Mutex::new(conf),
             config_changed: tokio::sync::watch::channel(0).0,
+            subtitle_revision: Mutex::default(),
             prompts,
             tokens: Tokens::load(&dir)?,
             tracks: Catalog::new(dir.join("tracks.json")),
@@ -320,6 +320,7 @@ impl Inner {
             on_air: Default::default(),
             dance_changed: Default::default(),
             boot_id: uuid::Uuid::new_v4().to_string(),
+            boot_time: Instant::now(),
         }))
     }
     pub fn notify_stage(&self, payload: Value) {
@@ -332,7 +333,25 @@ impl Inner {
         lock(&self.conf).clone()
     }
     pub fn set_config(&self, settings: Settings) {
-        *lock(&self.conf) = settings;
+        self.commit_config(settings, None);
+    }
+    /// Read these tokens while holding conf (snapshot) or gate (writer).
+    pub fn settings_revision(&self) -> Value {
+        serde_json::json!({"boot": self.boot_id, "seq": *self.config_changed.borrow()})
+    }
+    pub fn subtitle_revision(&self) -> Value {
+        let (seq, edit) = *lock(&self.subtitle_revision);
+        serde_json::json!({"boot": self.boot_id, "seq": seq, "edit": edit})
+    }
+    pub fn commit_config(&self, settings: Settings, subtitle_edit: Option<uuid::Uuid>) {
+        let mut cfg = lock(&self.conf);
+        if subtitle_edit.is_some() || settings.subtitles != cfg.subtitles {
+            // Even an explicit Off that already matches fences an On still in transit.
+            let mut revision = lock(&self.subtitle_revision);
+            revision.0 += 1;
+            revision.1 = subtitle_edit;
+        }
+        *cfg = settings;
         self.config_changed.send_modify(|v| *v += 1);
     }
     pub fn store_key(&self, name: &str, value: &str) -> Result<()> {

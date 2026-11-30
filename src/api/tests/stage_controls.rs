@@ -4,6 +4,7 @@ use crate::{
     session::Run,
     wire::Command,
 };
+use reqwest::Method;
 
 async fn stage_control_server(
     app: &App,
@@ -23,6 +24,134 @@ fn heartbeat(app: &App) -> Result<Value> {
     }))?;
     drop(screen);
     output::heartbeat(app, q)
+}
+
+fn admin(app: &App, base: &str, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    app.http
+        .request(method, format!("{base}/{path}"))
+        .bearer_auth(&app.tokens.admin)
+}
+
+#[tokio::test]
+async fn full_replacements_reject_stale_snapshots_and_accept_fresh_and_legacy_settings()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let (base, server) = stage_control_server(&app).await?;
+    let get = || async {
+        admin(&app, &base, Method::GET, "config")
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    let put = |cfg: &Value| admin(&app, &base, Method::PUT, "config").json(cfg).send();
+    let live = |on| {
+        admin(&app, &base, Method::POST, "live-controls")
+            .json(&json!({"subtitles":on}))
+            .send()
+    };
+
+    live(true).await?.error_for_status()?;
+    let mut stale = get().await?["settings"].take();
+    assert!(stale["revision"]["seq"].is_u64());
+    stale["action_gap"] = 19.into();
+    live(false).await?.error_for_status()?;
+    assert_eq!(put(&stale).await?.status(), StatusCode::CONFLICT);
+    assert!(!app.config().subtitles);
+    assert_ne!(app.config().action_gap, 19);
+
+    let mut fresh = get().await?["settings"].take();
+    fresh["subtitles"] = true.into();
+    fresh["action_gap"] = 19.into();
+    put(&fresh).await?.error_for_status()?;
+    let persisted: Value = config::read_json(&dir.path().join("settings.json"))?;
+    assert_eq!(persisted, json!(app.config()));
+    assert!(persisted.get("revision").is_none() && persisted.get("subtitle_revision").is_none());
+    assert!(app.config().subtitles);
+    assert_eq!(app.config().action_gap, 19);
+    let mut explicit = persisted;
+    explicit["subtitles"] = false.into();
+    put(&explicit).await?.error_for_status()?;
+    assert!(!app.config().subtitles);
+    explicit["unknown_field"] = true.into();
+    assert_eq!(
+        put(&explicit).await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_acknowledged_off_fences_replays_even_when_on_never_reached_the_server() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let (base, server) = stage_control_server(&app).await?;
+    let live = |body: &Value| {
+        admin(&app, &base, Method::POST, "live-controls")
+            .json(body)
+            .send()
+    };
+    for delivered in [true, false] {
+        let snapshot: Value = admin(&app, &base, Method::GET, "config")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let on = json!({"subtitles":true,"edit_id":uuid::Uuid::new_v4(),"subtitle_revision":snapshot["subtitle_revision"]});
+        admin(&app, &base, Method::POST, "audio-live")
+            .json(&json!({"bgm_volume":30}))
+            .send()
+            .await?
+            .error_for_status()?;
+        if delivered {
+            let ack: Value = live(&on).await?.error_for_status()?.json().await?;
+            assert_eq!(ack["subtitle_revision"]["edit"], on["edit_id"]);
+        }
+        let current = status(State(app.clone())).await;
+        let off = json!({"subtitles":false,"subtitle_revision":current["subtitle_revision"]});
+        let ack: Value = live(&off).await?.error_for_status()?.json().await?;
+        let replay = live(&on).await?;
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+        let conflict: Value = replay.json().await?;
+        assert_eq!(conflict["subtitle_revision"], ack["subtitle_revision"]);
+        assert_eq!(conflict["subtitles"], false);
+        assert!(!app.config().subtitles);
+    }
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restart_invalidates_both_kinds_of_revision_even_at_the_same_counter() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = Inner::new(dir.path().into())?;
+    let (base, server) = stage_control_server(&first).await?;
+    let old: Value = admin(&first, &base, Method::GET, "config")
+        .send()
+        .await?
+        .json()
+        .await?;
+    server.abort();
+    let app = Inner::new(dir.path().into())?;
+    let (base, server) = stage_control_server(&app).await?;
+    let put = admin(&app, &base, Method::PUT, "config")
+        .json(&old["settings"])
+        .send()
+        .await?;
+    assert_eq!(put.status(), StatusCode::CONFLICT);
+    let on = json!({"subtitles":true,"subtitle_revision":old["subtitle_revision"]});
+    let replay = admin(&app, &base, Method::POST, "live-controls")
+        .json(&on)
+        .send()
+        .await?;
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    assert!(!app.config().subtitles);
+    assert!(!dir.path().join("settings.json").exists());
+    server.abort();
+    Ok(())
 }
 
 #[tokio::test]
@@ -170,6 +299,14 @@ async fn fresh_and_lagged_stage_subscriptions_expire_the_line_at_its_original_se
     let current = heartbeat(&app)?;
     assert!(current["media_version"].as_u64() > original["media_version"].as_u64());
     assert_eq!(current["subtitle_until"], original["subtitle_until"]);
+    assert_eq!(
+        current["subtitle_deadline_ms"],
+        original["subtitle_deadline_ms"]
+    );
+    assert_eq!(
+        current["server_time_ms"].as_u64().unwrap() - original["server_time_ms"].as_u64().unwrap(),
+        3000
+    );
     assert!(current["subtitle_ttl_ms"].as_u64().unwrap() <= 27_000);
     let (snapshot, _) = stage_subscription(&app);
     assert_eq!(
@@ -204,6 +341,7 @@ async fn fresh_and_lagged_stage_subscriptions_expire_the_line_at_its_original_se
         assert_eq!(clear["subtitle"], "");
         assert_eq!(clear["subtitle_until"], 0);
         assert_eq!(clear["subtitle_ttl_ms"], 0);
+        assert!(clear["subtitle_deadline_ms"].is_null());
     }
     Ok(())
 }

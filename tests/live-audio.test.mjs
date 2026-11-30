@@ -92,7 +92,7 @@ async function settingsPage() {
     addEventListener(name, fn) { this[name] = fn; }, reportValidity: () => true,
   });
   function node(id) {
-    if (!nodes.has(id)) nodes.set(id, field());
+    if (!nodes.has(id)) nodes.set(id, Object.assign(field(), { name: id }));
     return nodes.get(id);
   }
   node("settings").elements = { namedItem: node };

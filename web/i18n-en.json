@@ -862,6 +862,8 @@
   "同一数据目录已有 Vorela 在运行": "Another Vorela instance is already using this data folder",
   "直播调控": "Live controls",
   "舞台字幕": "Stage captions",
+  "设置已在其他窗口更改，请重新加载后再保存": "Settings changed in another window. Reload before saving.",
+  "字幕设置已在其他窗口更改": "Caption settings changed in another window.",
   "自动编排": "Choreography",
   "舞台显示实时字幕": "Show live captions on Stage",
   "自动动作编排": "Automatic choreography",

@@ -15,6 +15,7 @@ const EMBEDDED: &[&str] = &[
     "/stage-song.js",
     "/stage-captions.js",
     "/live-audio.js",
+    "/studio-captions.js",
     "/stage.js",
     "/style.css",
     "/mark.png",

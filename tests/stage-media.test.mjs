@@ -107,7 +107,9 @@ function grant(opts, epoch, snapshot = {}) {
 async function stage(firstHeartbeat, createElement = element) {
   const elements = new Map(), requests = [], timers = [], timeouts = [], listeners = {};
   let now = 0;
-  const start = Date.now(), wallTime = () => start + now;
+  let start = Date.now();
+  const wallTime = () => start + now;
+  const rollBackClock = ms => { start -= ms; };
   function advanceTo(time) {
     assert.ok(time >= now);
     now = time;
@@ -148,7 +150,7 @@ async function stage(firstHeartbeat, createElement = element) {
   await turn();
   const boot = grant(requests[0].opts, 1);
   const send = (version, event, fields = {}) => app.handleStageEvent({ boot_id: boot.boot_id, lease_epoch: boot.lease_epoch, media_version: version, event, ...fields });
-  return { app, send, node, requests, network, advanceTo, timers, timeouts, listeners, response, boot, streams, check, wallTime, rtcSdk: context.window.TRTC };
+  return { app, send, node, requests, network, advanceTo, timers, timeouts, listeners, response, boot, streams, check, wallTime, rollBackClock, rtcSdk: context.window.TRTC };
 }
 const bgm = (id, revision, paused = false) => ({ enabled: true, track_id: id, revision, online: true, paused_for_dance: paused });
 
@@ -193,22 +195,28 @@ test("a delayed heartbeat or resubscribed event at a newer BGM version cannot re
   assert.equal(sub.textContent, "");
 });
 
-test("the first heartbeat and stream snapshot after reconnect honor the original server expiry", async () => {
-  const slow = Promise.withResolvers();
-  const { boot, node, response, advanceTo, wallTime, rtcSdk, streams } = await stage(() => slow.promise);
-  connectableRtc(rtcSdk);
-  const line = { live_id: "room", subtitle: "expired in transit", subtitle_until: wallTime() + 120, subtitle_ttl_ms: 120 };
-  advanceTo(400);
-  slow.resolve(response({ ...boot, ...line, media_version: 8, rtc: { channel_id: "42" } }));
-  await turn();
-  assert.equal(node("sub").textContent, "");
-  streams[0].event({ ...boot, ...line, event: "subtitle_state", media_version: 9 });
-  assert.equal(node("sub").textContent, "");
-  streams[0].event({ ...boot, ...line, event: "subtitle_state", media_version: 10,
-    subtitle: "still current", subtitle_until: wallTime() + 160, subtitle_ttl_ms: 160 });
-  assert.equal(node("sub").textContent, "still current");
-  advanceTo(560);
-  assert.equal(node("sub").textContent, "");
+test("first heartbeat and first SSE after clock rollback use the server's monotonic caption deadline", async () => {
+  for (const firstInHeartbeat of [true, false]) {
+    const slow = Promise.withResolvers();
+    const { boot, node, response, advanceTo, wallTime, rollBackClock, rtcSdk, streams } = await stage(() => slow.promise);
+    connectableRtc(rtcSdk);
+    const serverTime = 8500;
+    const line = { live_id: "room", subtitle: "expired in transit", subtitle_until: wallTime() + 120,
+      subtitle_ttl_ms: 120, subtitle_deadline_ms: serverTime + 120 };
+    advanceTo(400);
+    rollBackClock(1000);
+    slow.resolve(response({ ...boot, ...(firstInHeartbeat ? line : {}), live_id: "room", server_time_ms: serverTime,
+      media_version: 8, rtc: { channel_id: "42" } }));
+    await turn();
+    assert.equal(node("sub").textContent, "");
+    streams[0].event({ ...boot, ...line, event: "subtitle_state", media_version: 9 });
+    assert.equal(node("sub").textContent, "");
+    streams[0].event({ ...boot, ...line, event: "subtitle_state", media_version: 10, subtitle: "still current",
+      subtitle_until: wallTime() + 160, subtitle_ttl_ms: 160, subtitle_deadline_ms: serverTime + 560 });
+    assert.equal(node("sub").textContent, "still current", "a fresh utterance after the rollback is visible");
+    advanceTo(560);
+    assert.equal(node("sub").textContent, "");
+  }
 });
 
 test("captions follow the RTC room and clear on dance preparation, session changes and lease release", async () => {

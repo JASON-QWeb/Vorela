@@ -728,11 +728,11 @@ async function poll() {
     }
     if (v.boot_id) serverBootId = v.boot_id;
     if (!acceptHeartbeat(v, reqBody, sentAt)) return;
+    captions.observeClock(v.server_time_ms, sentAt);
     if (occupiedNotice) occupiedNotice.hidden = true;
     document.title = t("Vorela · 舞台输出");
     dispatchSnapshot(v, handleStageEvent);
     if (!sseAbort) {
-      // The opening snapshot covers media changes made while the claim was in flight.
       sseAbort = new AbortController();
       const { signal } = sseAbort;
       readStageEvents(token, signal, msg => {

@@ -137,6 +137,7 @@ async fn status(State(app): S) -> Json<Value> {
     {
         let cfg = lock(&app.conf);
         v["live_controls"] = json!({ "subtitles": cfg.subtitles });
+        v["subtitle_revision"] = app.subtitle_revision();
         v["choreo_available"] = (!cfg.actions.is_empty()).into();
     }
     let s = lock(&app.screen);
@@ -159,19 +160,28 @@ async fn settings(State(app): S) -> Api<Json<Value>> {
     for n in config::KEY_NAMES {
         keys.insert(n.into(), json!(secrets.get(n)?.is_some()));
     }
-    let cfg = app.config();
+    let (mut cfg, revision, subtitle_revision) = {
+        let cfg = lock(&app.conf);
+        (
+            json!(&*cfg),
+            app.settings_revision(),
+            app.subtitle_revision(),
+        )
+    };
+    // A normal read/edit/PUT carries its precondition along with the settings.
+    cfg["revision"] = revision;
     Ok(Json(
-        json!({"settings":cfg,"keys":keys,"avatar":app.dir.join("avatar.image").is_file(),
+        json!({"settings":cfg,"subtitle_revision":subtitle_revision,"keys":keys,"avatar":app.dir.join("avatar.image").is_file(),
         "ffmpeg":audio::ffmpeg().is_some(),"unconfirmed":app.dir.join("open-session.json").is_file(),"data_dir":app.dir}),
     ))
 }
-async fn update(State(app): S, Json(c): Json<Settings>) -> Api<Json<Value>> {
-    let _g = app.gate.lock().await;
-    save_settings(&app, &app.config(), c).await
-}
-
 // Both the replacement and the field patch hold app.gate through this commit.
-async fn save_settings(app: &App, previous: &Settings, c: Settings) -> Api<Json<Value>> {
+async fn save_settings(
+    app: &App,
+    previous: &Settings,
+    c: Settings,
+    subtitle_edit: bool,
+) -> Api<Json<Value>> {
     use crate::media::{Media, Part};
     busy(app)?;
     c.validate()?;
@@ -186,7 +196,7 @@ async fn save_settings(app: &App, previous: &Settings, c: Settings) -> Api<Json<
     {
         let mut media = Media::lock(app);
         let subtitles_changed = previous.subtitles != c.subtitles;
-        app.set_config(c);
+        app.commit_config(c, subtitle_edit.then(uuid::Uuid::new_v4));
         media.changed(if subtitles_changed {
             &[Part::Bgm, Part::Subtitle]
         } else {
@@ -763,6 +773,8 @@ struct Choreo {
     on: bool,
 }
 async fn choreo(State(app): S, Json(q): Json<Choreo>) -> Api<Json<Value>> {
+    // Acknowledge a toggle after any socket write already admitted has finished.
+    let _air = app.on_air.write().await;
     crate::choreo::enable(&app, q.on)?;
     Ok(ok())
 }

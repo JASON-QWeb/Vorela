@@ -25,6 +25,7 @@ export async function request(path, options = {}) {
     const error = new Error(response.status === 401 ? t("请从 Vorela 应用打开控制台") : body.error ? tr(body.error) : t("请求失败（HTTP {0}）", response.status));
     error.status = response.status;
     error.raw = body.error || "";
+    error.data = body;
     throw error;
   }
   return response;
@@ -89,19 +90,34 @@ export function confirmAction(title, desc, verb) {
   });
 }
 export let configuration;
+const formBaseline = new Map();
+const displayedValue = field => field.type === "checkbox" ? field.checked : String(field.value);
+
+function fillSettings(fields, submitted) {
+  const form = el("settings");
+  for (const [key, value] of Object.entries(fields)) {
+    const field = form.elements.namedItem(key);
+    if (field?.name !== key) continue;
+    const draft = submitted?.has(key) && !liveAudio.supports(key) && displayedValue(field) !== submitted.get(key);
+    // Measure the normalized server value without disturbing the draft or its caret.
+    const target = draft ? field.cloneNode(true) : field;
+    if (target.type === "checkbox") target.checked = value;
+    else target.value = Array.isArray(value) ? value.join("\n") : value;
+    const baseline = displayedValue(target);
+    formBaseline.set(key, baseline);
+    if (draft && displayedValue(field) !== baseline) dirty = true;
+  }
+}
+
 function syncLiveForm(patch) {
   if (configuration) Object.assign(configuration.settings, patch);
-  for (const [key, value] of Object.entries(patch)) {
-    const field = el("settings").elements.namedItem(key);
-    if (!field) continue;
-    if (field.type === "checkbox") field.checked = value;
-    else field.value = value;
-  }
+  fillSettings(patch);
   onLiveUpdate();
 }
 const liveAudio = liveAudioSaver({
   write: (patch, path) => api(path, patch, "POST", AbortSignal.timeout(8000)),
   syncForm: syncLiveForm,
+  conflict: () => notify(t("字幕设置已在其他窗口更改")),
   unsaved(error) {
     const node = el("liveAudioStatus");
     node.hidden = !error;
@@ -111,11 +127,12 @@ const liveAudio = liveAudioSaver({
 export const pushLiveAudio = patch => liveAudio.push(patch);
 export function readLiveControls() {
   const overlay = liveAudio.overlay();
-  return values => {
+  return (values, revision) => {
     if (!configuration || !values) return;
-    const local = overlay();
-    const changes = Object.entries(values).filter(([key, value]) =>
-      !(key in local) && value !== configuration.settings[key]);
+    const local = overlay(values, revision);
+    const changes = Object.keys(values).filter(key => key === "subtitles" || !(key in local))
+      .map(key => [key, local[key] ?? values[key]])
+      .filter(([key, value]) => value !== configuration.settings[key]);
     if (changes.length) syncLiveForm(Object.fromEntries(changes));
   };
 }
@@ -239,23 +256,28 @@ async function loadPrompt(lang, id = configuration.settings.prompt_profile) {
   showPrompt();
 }
 
-export async function loadConfig() {
+function captureForm(form) {
+  const values = new Map();
+  for (const key of formBaseline.keys()) {
+    const field = form.elements.namedItem(key);
+    if (field) values.set(key, displayedValue(field));
+  }
+  return values;
+}
+
+export async function loadConfig(submitted) {
   const overlay = liveAudio.overlay();
   const d = await api("/api/config");
-  Object.assign(d.settings, overlay());
+  delete d.settings.revision;
+  Object.assign(d.settings, overlay(d.settings, d.subtitle_revision));
   const profileChanged = d.settings.prompt_profile !== configuration?.settings.prompt_profile;
   configuration = d;
   dirty = false;
   const form = el("settings");
-  for (const [k, v] of Object.entries(d.settings)) {
-    const input = form.elements.namedItem(k);
-    if (!input) continue;
-    if (input.type === "checkbox") input.checked = v;
-    else if (Array.isArray(v)) input.value = v.join("\n");
-    else input.value = v;
-  }
-  syncLanguageUI(d.settings.live_language || "zh");
-  syncPlatformUI(d.settings.live_platform);
+  formBaseline.clear();
+  fillSettings(d.settings, submitted);
+  syncLanguageUI(form.elements.namedItem("live_language")?.value || d.settings.live_language || "zh");
+  syncPlatformUI(form.elements.namedItem("live_platform")?.value || d.settings.live_platform);
   if (profileChanged) {
     promptDocs.clear();
     promptErrors.clear();
@@ -442,17 +464,13 @@ export async function obsApp() {
 
 function editedSettings(form, settings) {
   const changes = {};
-  for (const [key, original] of Object.entries(settings)) {
+  for (const [key, baseline] of formBaseline) {
     const field = form.elements.namedItem(key);
     if (!field) continue;
-    if (field.type === "checkbox") {
-      if (field.checked !== original) changes[key] = field.checked;
-      continue;
-    }
-    const value = String(field.value);
-    const displayed = Array.isArray(original) ? original.join("\n") : String(original);
-    if (value === displayed) continue;
-    if (Array.isArray(original)) changes[key] = value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const value = displayedValue(field);
+    if (value === baseline) continue;
+    if (field.type === "checkbox") changes[key] = value;
+    else if (Array.isArray(settings[key])) changes[key] = value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     else changes[key] = field.type === "number" ? Number(value) : value.trim();
   }
   return changes;
@@ -492,9 +510,10 @@ export function setupConfig(updated, liveUpdated = () => {}) {
     const form = el("settings");
     if (!form.reportValidity()) return;
     const prevLang = configuration.settings.live_language;
+    const submitted = captureForm(form);
     const changes = editedSettings(form, configuration.settings);
     await liveAudio.saveSettings(changes, patch => api("/api/config", patch, "PATCH"));
-    await loadConfig();
+    await loadConfig(submitted);
     await voiceStatus();
     notify(
       changes.live_language && prevLang !== changes.live_language

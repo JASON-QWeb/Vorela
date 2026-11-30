@@ -61,6 +61,12 @@ async function studio(t) {
   const cfg = { subtitles: false, actions: [], action_gap: 12, max_minutes: 5 };
   const state = { phase: "idle", metrics: {}, events: [], bgm_requests: [], choreo: false };
   const requests = [], delayed = {}, timers = new Map();
+  let revision = 0, subtitleRevision = { boot: "test", seq: 0, edit: null };
+  function remoteCaption(value, edit = null) {
+    cfg.subtitles = value;
+    subtitleRevision = { boot: "test", seq: subtitleRevision.seq + 1, edit };
+    revision++;
+  }
   let poll, index = 0;
   t.mock.method(globalThis, "setInterval", fn => { poll = fn; return 1; });
   t.mock.method(globalThis, "clearTimeout", id => timers.delete(id));
@@ -70,13 +76,25 @@ async function studio(t) {
     const method = options.method, body = options.body && JSON.parse(options.body);
     requests.push({ path, method, body });
     if (path === "/api/config") {
-      if (method === "PATCH") Object.assign(cfg, body);
-      return Response.json({ settings: cfg, keys: {} });
+      if (method === "PATCH") {
+        delayed.patchStarted?.resolve();
+        if (delayed.patch) await delayed.patch.promise;
+        Object.assign(cfg, body);
+        revision++;
+      }
+      return Response.json({ settings: { ...cfg, revision: { boot: "test", seq: revision } }, keys: {}, subtitle_revision: subtitleRevision });
     }
-    if (path === "/api/live-controls") Object.assign(cfg, body);
+    if (path === "/api/live-controls") {
+      if (body.subtitle_revision?.seq !== subtitleRevision.seq) {
+        return Response.json({ error: "Conflict", subtitles: cfg.subtitles, subtitle_revision: subtitleRevision }, { status: 409 });
+      }
+      remoteCaption(body.subtitles, body.edit_id);
+      return Response.json({ ok: true, subtitles: cfg.subtitles, subtitle_revision: subtitleRevision });
+    }
     if (path === "/api/choreo") state.choreo = body.on;
     if (path === "/api/status") {
-      const response = Response.json({ ...state, choreo_available: !!cfg.actions.length, live_controls: { subtitles: cfg.subtitles } });
+      const response = Response.json({ ...state, choreo_available: !!cfg.actions.length,
+        live_controls: { subtitles: cfg.subtitles }, subtitle_revision: subtitleRevision });
       if (delayed.status) await delayed.status.promise;
       return response;
     }
@@ -86,11 +104,11 @@ async function studio(t) {
   await import("../web/studio.js");
   await turn();
   const flush = () => [...timers.values()].findLast(timer => timer.ms === 180).fn();
-  return { el, button, cfg, state, requests, delayed, flush, poll };
+  return { el, button, cfg, state, requests, delayed, flush, poll, remoteCaption };
 }
 
 test("desk and settings bind live captions, pose reset and the configured action loop", async t => {
-  const { el, button, cfg, state, requests, delayed, flush, poll } = await studio(t);
+  const { el, button, cfg, state, requests, delayed, flush, poll, remoteCaption } = await studio(t);
   assert.match(html, /<button[^>]+id="resetPose"[^>]+disabled/);
   assert.match(html, /<button[^>]+id="toggleChoreo"[^>]+aria-pressed="false"[^>]+disabled/);
   assert.match(settingsHtml, /name="action_gap" min="2" max="300" required/);
@@ -111,7 +129,10 @@ test("desk and settings bind live captions, pose reset and the configured action
   await button.click();
   assert.equal(el("subtitles").checked, true);
   await flush();
-  assert.deepEqual(requests.find(req => req.path === "/api/live-controls").body, { subtitles: true });
+  const first = requests.find(req => req.path === "/api/live-controls").body;
+  assert.equal(first.subtitles, true);
+  assert.deepEqual(first.subtitle_revision, { boot: "test", seq: 0, edit: null });
+  assert.ok(first.edit_id);
   delayed.status.resolve();
   await oldPoll;
   delete delayed.status;
@@ -119,7 +140,7 @@ test("desk and settings bind live captions, pose reset and the configured action
 
   // A second console turns captions off while this form still shows them on.
   state.phase = "ended";
-  cfg.subtitles = false;
+  remoteCaption(false);
   el("actions").value = " wave \n\nnod ";
   el("action_gap").value = "4";
   await el("save").click();
@@ -134,10 +155,11 @@ test("desk and settings bind live captions, pose reset and the configured action
   assert.equal(button.getAttribute("aria-pressed"), "true");
   const start = requests.length;
   await el("save").click();
-  assert.deepEqual(requests.slice(start).filter(req => req.body), [
-    { path: "/api/live-controls", method: "POST", body: { subtitles: true } },
-  ], "saving only the live checkbox uses the live-safe endpoint");
-  cfg.subtitles = false;
+  const writes = requests.slice(start).filter(req => req.body);
+  assert.deepEqual(writes.map(req => req.path), ["/api/live-controls"], "the live checkbox uses the live-safe endpoint");
+  assert.equal(writes[0].body.subtitles, true);
+  assert.equal(writes[0].body.subtitle_revision.seq, 2);
+  remoteCaption(false);
   await poll();
   assert.equal(el("subtitles").checked, false, "a subsequent status poll synchronizes a remote toggle");
   assert.equal(el("toggleChoreo").disabled, false);
@@ -146,4 +168,28 @@ test("desk and settings bind live captions, pose reset and the configured action
   await el("toggleChoreo").click();
   assert.equal(el("toggleChoreo").getAttribute("aria-pressed"), "false");
   assert.deepEqual(requests.filter(req => req.path === "/api/choreo").map(req => req.body), [{ on: true }, { on: false }]);
+
+  await t.test("a save retains a later action-list draft and a caption click, and excludes API metadata", async () => {
+    const settings = await import("../web/settings.js");
+    assert.equal(settings.configuration.settings.revision, undefined);
+    state.phase = "ended";
+    delayed.patch = Promise.withResolvers();
+    delayed.patchStarted = Promise.withResolvers();
+    el("action_gap").value = "19";
+    const saving = el("save").click();
+    await delayed.patchStarted.promise;
+    el("actions").value = " turn\n  nod ";
+    await el("settings").dispatch("input", { target: el("actions") });
+    await button.click();
+    await flush();
+    delayed.patch.resolve();
+    await saving;
+    assert.equal(el("actions").value, " turn\n  nod ");
+    assert.equal(el("subtitles").checked, true);
+    assert.equal(settings.settingsDirty(), true);
+    assert.deepEqual(requests.findLast(req => req.method === "PATCH").body, { action_gap: 19 });
+    await el("save").click();
+    assert.deepEqual(requests.findLast(req => req.method === "PATCH").body, { actions: ["turn", "nod"] });
+    assert.equal(settings.settingsDirty(), false);
+  });
 });

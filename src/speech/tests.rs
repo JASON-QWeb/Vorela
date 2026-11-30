@@ -88,6 +88,7 @@ async fn stream_pcm_cued_emits_signal_9_only_after_delay_frames() {
                 signal_texts.push(payload["text_msg"]["content"].as_str().unwrap().to_owned());
             }
             Command::Signal(other, _) => panic!("unexpected signal type {other}"),
+            Command::ChoreoAction(_, _) => panic!("unexpected choreography during singing"),
         }
     }
 

@@ -38,6 +38,13 @@ pub fn with_subtitle(app: &App, mut message: Value) -> Value {
     message["subtitle"] = if ttl > 0 { view.subtitle.as_str() } else { "" }.into();
     message["subtitle_until"] = if ttl > 0 { view.subtitle_until } else { 0 }.into();
     message["subtitle_ttl_ms"] = ttl.into();
+    message["subtitle_deadline_ms"] = if ttl > 0 {
+        view.subtitle_deadline
+            .map(|end| end.duration_since(app.boot_time).as_millis() as u64)
+    } else {
+        None
+    }
+    .into();
     message
 }
 
@@ -211,6 +218,7 @@ pub fn heartbeat(app: &App, q: Report) -> Result<Value> {
         app,
         json!({
             "owner": !released, "claim_id":claim_id, "available":released,
+            "server_time_ms": app.boot_time.elapsed().as_nanos().div_ceil(1_000_000) as u64,
             "check": check,
             "rtc": rtc,
             "phase": phase,

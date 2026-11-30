@@ -284,7 +284,7 @@ async function tick(refresh = false) {
     const syncLive = readLiveControls();
     const v = await api("/api/status", undefined, "GET", poll.signal);
     if (poll.signal.aborted) return;
-    syncLive(v.live_controls);
+    syncLive(v.live_controls, v.subtitle_revision);
     paint(v);
     timer++;
     if (document.hidden) monitor.cancel();
