@@ -1,8 +1,8 @@
-use crate::{audio, config, state::App};
+use crate::{audio, config, file_cache::read_regular, state::App};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -25,13 +25,8 @@ pub struct BgmTrack {
     pub source_ext: String,
 }
 
-pub fn list(app: &App) -> Result<Vec<Track>> {
-    let file = app.dir.join("tracks.json");
-    if file.exists() {
-        config::read_json(&file)
-    } else {
-        Ok(Vec::new())
-    }
+pub fn list(app: &App) -> Result<Arc<Vec<Track>>> {
+    app.tracks.get()
 }
 fn pcm_path(app: &App, id: Uuid) -> PathBuf {
     app.dir.join("tracks").join(format!("{id}.pcm"))
@@ -74,8 +69,8 @@ pub async fn add(app: &App, title: &str, ext_hint: Option<&str>, bytes: &[u8]) -
         let _ = std::fs::remove_file(&p_file);
         return Err(e);
     }
-    tracks.push(t.clone());
-    if let Err(e) = config::write_json(&app.dir.join("tracks.json"), &tracks) {
+    Arc::make_mut(&mut tracks).push(t.clone());
+    if let Err(e) = app.tracks.save(tracks) {
         let _ = std::fs::remove_file(&p_file);
         if let Some(sf) = s_file {
             let _ = std::fs::remove_file(sf);
@@ -91,8 +86,8 @@ pub async fn remove(app: &App, id: Uuid) -> Result<()> {
         .iter()
         .position(|t| t.id == id)
         .context("找不到曲目")?;
-    let removed = tracks.remove(index);
-    config::write_json(&app.dir.join("tracks.json"), &tracks)?;
+    let removed = Arc::make_mut(&mut tracks).remove(index);
+    app.tracks.save(tracks)?;
     let p = pcm_path(app, id);
     if p.exists() {
         let _ = std::fs::remove_file(p);
@@ -109,8 +104,8 @@ pub async fn clear(app: &App) -> Result<usize> {
     let _g = app.library_gate.lock().await;
     let tracks = list(app)?;
     let count = tracks.len();
-    config::write_json(&app.dir.join("tracks.json"), &Vec::<Track>::new())?;
-    for t in tracks {
+    app.tracks.save(Arc::default())?;
+    for t in tracks.iter() {
         let p = pcm_path(app, t.id);
         if p.exists() {
             let _ = std::fs::remove_file(p);
@@ -125,19 +120,17 @@ pub async fn clear(app: &App) -> Result<usize> {
     Ok(count)
 }
 pub async fn audio(app: &App, id: Uuid) -> Result<Bytes> {
-    Ok(tokio::fs::read(pcm_path(app, id))
+    Ok(read_regular(pcm_path(app, id), audio::MAX_AUDIO)
         .await
         .context("曲目已移除或无法读取")?
         .into())
 }
 pub async fn playback_audio(app: &App, id: Uuid) -> Result<(&'static str, Bytes)> {
-    let track = list(app)?
-        .into_iter()
-        .find(|t| t.id == id)
-        .context("找不到曲目")?;
+    let tracks = list(app)?;
+    let track = tracks.iter().find(|t| t.id == id).context("找不到曲目")?;
     if !track.source_ext.is_empty() {
         let p = source_path(app, id, &track.source_ext);
-        if let Ok(raw) = tokio::fs::read(&p).await {
+        if let Ok(raw) = read_regular(p, audio::MAX_AUDIO).await {
             return Ok((audio::mime_for_ext(&track.source_ext), raw.into()));
         }
     }
@@ -149,13 +142,8 @@ pub async fn playback_audio(app: &App, id: Uuid) -> Result<(&'static str, Bytes)
 // Background Music (BGM) Library — Stage-only stereo playback (never drives Vidu)
 // =========================================================================
 
-pub fn bgm_list(app: &App) -> Result<Vec<BgmTrack>> {
-    let file = app.dir.join("bgm.json");
-    if file.exists() {
-        config::read_json(&file)
-    } else {
-        Ok(Vec::new())
-    }
+pub fn bgm_list(app: &App) -> Result<Arc<Vec<BgmTrack>>> {
+    app.bgm.get()
 }
 fn bgm_path(app: &App, id: Uuid, ext: &str) -> PathBuf {
     app.dir.join("bgm").join(format!("{id}.{ext}"))
@@ -197,9 +185,9 @@ pub async fn bgm_add(
     config::prepare_dir(&app.dir.join("bgm"))?;
     let file = bgm_path(app, t.id, ext);
     config::atomic(&file, &stored)?;
-    items.push(t.clone());
+    Arc::make_mut(&mut items).push(t.clone());
     let mut media = crate::media::Media::lock(app);
-    if let Err(e) = config::write_json(&app.dir.join("bgm.json"), &items) {
+    if let Err(e) = app.bgm.save(items) {
         let _ = std::fs::remove_file(file);
         return Err(e);
     }
@@ -213,9 +201,9 @@ pub async fn bgm_remove(app: &App, id: Uuid) -> Result<()> {
         .iter()
         .position(|t| t.id == id)
         .context("找不到背景音乐")?;
-    let removed = items.remove(index);
+    let removed = Arc::make_mut(&mut items).remove(index);
     let mut media = crate::media::Media::lock(app);
-    config::write_json(&app.dir.join("bgm.json"), &items)?;
+    app.bgm.save(items.clone())?;
     {
         let mut s = crate::state::lock(&app.screen);
         s.failed_bgm.remove(&id);
@@ -249,7 +237,7 @@ pub async fn bgm_clear(app: &App) -> Result<usize> {
     let items = bgm_list(app)?;
     let count = items.len();
     let mut media = crate::media::Media::lock(app);
-    config::write_json(&app.dir.join("bgm.json"), &Vec::<BgmTrack>::new())?;
+    app.bgm.save(Arc::default())?;
     {
         let mut s = crate::state::lock(&app.screen);
         s.bgm_enabled = false;
@@ -261,7 +249,7 @@ pub async fn bgm_clear(app: &App) -> Result<usize> {
     }
     media.changed(&[crate::media::Part::Bgm]);
     drop(media);
-    for t in items.into_iter().filter(|t| t.online.is_none()) {
+    for t in items.iter().filter(|t| t.online.is_none()) {
         let ext = if t.source_ext.is_empty() {
             "wav"
         } else {
@@ -280,7 +268,7 @@ pub async fn bgm_audio(app: &App, id: Uuid) -> Result<(&'static str, Bytes)> {
         .clone()
         .filter(|t| t.id == id);
     let item = requested
-        .or(bgm_list(app)?.into_iter().find(|t| t.id == id))
+        .or(bgm_list(app)?.iter().find(|t| t.id == id).cloned())
         .context("找不到背景音乐")?;
     if let Some(source) = item.online {
         return crate::music::audio_bytes(app, &source).await;
@@ -290,7 +278,7 @@ pub async fn bgm_audio(app: &App, id: Uuid) -> Result<(&'static str, Bytes)> {
     } else {
         item.source_ext.as_str()
     };
-    let raw = tokio::fs::read(bgm_path(app, id, ext))
+    let raw = read_regular(bgm_path(app, id, ext), audio::MAX_AUDIO)
         .await
         .context("背景音乐已移除或无法读取")?;
     Ok((audio::mime_for_ext(ext), raw.into()))

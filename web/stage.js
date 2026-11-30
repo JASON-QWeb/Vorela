@@ -2,6 +2,7 @@ import { t } from "./i18n.js";
 import { songPlayer } from "./stage-song.js";
 import { mediaClock, readStageEvents } from "./stage-events.js";
 import { dancePlayer } from "./stage-dance.js";
+import { frameUploader } from "./stage-frame.js";
 sessionStorage.removeItem("vorela.admin");
 const supplied = location.hash.slice(1);
 if (supplied) {
@@ -178,20 +179,11 @@ resume.onclick = async () => {
   }));
   updateResume();
 };
-async function frame(video, id = desired) {
-  const page = pageEpoch;
-  const c = document.createElement("canvas");
-  c.width = Math.min(480, video.videoWidth);
-  c.height = Math.max(1, Math.round((video.videoHeight * c.width) / video.videoWidth));
-  c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
-  const blob = await new Promise((resolve) => c.toBlob(resolve, "image/jpeg", 0.65));
-  if (blob && id && stageOwner && pageEpoch === page) {
-    await fetch("/api/frame/" + client + "/" + encodeURIComponent(id), {
-      method: "PUT",
-      headers: { Authorization: "Bearer " + token },
-      body: blob,
-    });
-  }
+const frames = frameUploader((id, body, signal, claimId) => fetch("/api/frame/" + client + "/" + encodeURIComponent(id), {
+  method: "PUT", headers: { Authorization: "Bearer " + token, "x-stage-claim-id": claimId }, body, signal,
+}));
+function frame(video, id = desired) {
+  return frames.capture(video, id, stageOwner && stageClaim?.id);
 }
 function observe() {
   const overlay = dance.visible();
@@ -209,7 +201,7 @@ function observe() {
     lastTime = video.currentTime;
     lastFrames = count || 0;
     if (!resumes.size) status = "playing";
-    frame(video).catch(() => {});
+    if (!overlay) frame(video).catch(() => {});
   } else if (lastFrameAt && t - lastFrameAt > 5000) {
     status = "lost";
     frameRate = 0;
@@ -608,6 +600,7 @@ function releaseOutput(revoke = false) {
   clearTimeout(stageClaim?.timer);
   stageClaim = null;
   pageEpoch++;
+  frames.reset();
   sseAbort?.abort();
   sseAbort = null;
   stageOwner = false;

@@ -1,12 +1,15 @@
+use crate::file_cache::{FileCache, open_regular};
 pub use crate::paths::{env_file_path, qa_file_path};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    collections::HashMap,
     env, fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -18,7 +21,7 @@ pub const ZONOS: &str = "mlx-community/ZONOS3-Mini";
 pub const MING_VOICE: &str = "灵小柔";
 pub const ZONOS_VOICE: &str = "willow";
 mod song_titles;
-pub use song_titles::resolve_song_title;
+pub use song_titles::{SongTitles, resolve_song_title};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -379,11 +382,22 @@ pub fn read_json<T: DeserializeOwned>(p: &Path) -> Result<T> {
     serde_json::from_slice(&fs::read(p)?).with_context(|| format!("无法读取 {}", p.display()))
 }
 pub fn atomic(p: &Path, data: &[u8]) -> Result<()> {
+    write_temp(p, data)?.persist(p)?;
+    Ok(())
+}
+pub(crate) fn write_temp(p: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
     let parent = p.parent().context("无法定位配置目录")?;
     let mut f = tempfile::NamedTempFile::new_in(parent)?;
     f.write_all(data)?;
     f.as_file().sync_all()?;
-    f.persist(p)?;
+    Ok(f)
+}
+pub async fn atomic_async(path: PathBuf, data: bytes::Bytes) -> Result<()> {
+    let (temp, path) =
+        tokio::task::spawn_blocking(move || write_temp(&path, &data).map(|file| (file, path)))
+            .await??;
+    // Only the still-admitted request can commit a prepared file after shutdown.
+    temp.persist(path)?;
     Ok(())
 }
 pub fn write_json<T: Serialize>(p: &Path, value: &T) -> Result<()> {
@@ -480,27 +494,49 @@ fn parse_env_line(line: &str) -> Option<(String, String)> {
     Some((key.to_owned(), parsed))
 }
 
-fn read_env_value(path: &Path, candidates: &[&str]) -> Result<Option<String>> {
-    let text = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("无法读取 {}", path.display())),
-    };
-    let mut entries = std::collections::HashMap::new();
-    for line in text.lines() {
-        if let Some((k, v)) = parse_env_line(line) {
-            entries.insert(k, v);
-        }
+type EnvEntries = HashMap<String, String>;
+static ENV_CACHE: FileCache<EnvEntries> = FileCache::new();
+
+fn env_entries(path: &Path) -> Result<Arc<EnvEntries>> {
+    ENV_CACHE
+        .get(path, |mut file| {
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            Ok(text.lines().filter_map(parse_env_line).collect())
+        })
+        .with_context(|| format!("无法读取 {}", path.display()))
+}
+
+/// A request can check several keys against one file snapshot.
+#[derive(Default)]
+pub struct Keys(Option<Arc<EnvEntries>>);
+
+impl Keys {
+    fn file_value(&mut self, path: &Path, candidates: &[&str]) -> Result<Option<String>> {
+        let entries = match &mut self.0 {
+            Some(entries) => entries,
+            slot => slot.insert(env_entries(path)?),
+        };
+        Ok(candidates
+            .iter()
+            .filter_map(|&key| entries.get(key))
+            .map(|v| v.trim())
+            .find(|v| !v.is_empty())
+            .map(str::to_owned))
     }
-    for &c in candidates {
-        if let Some(v) = entries.get(c) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_owned()));
+
+    pub fn get(&mut self, name: &str) -> Result<Option<String>> {
+        ensure!(KEY_NAMES.contains(&name), "未知密钥");
+        let candidates = key_env_vars(name);
+        for &var in candidates {
+            if let Ok(v) = env::var(var)
+                && !v.trim().is_empty()
+            {
+                return Ok(Some(v.trim().to_owned()));
             }
         }
+        self.file_value(&env_file_path()?, candidates)
     }
-    Ok(None)
 }
 
 fn format_env_value(value: &str) -> String {
@@ -517,7 +553,7 @@ fn format_env_value(value: &str) -> String {
 fn write_env_key(path: &Path, name: &str, value: &str) -> Result<()> {
     let candidates = key_env_vars(name);
     let canonical = candidates[0];
-    let existing = match fs::read_to_string(path) {
+    let existing = match open_regular(path).and_then(|(file, _)| std::io::read_to_string(file)) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("无法读取 {}", path.display())),
@@ -545,21 +581,12 @@ fn write_env_key(path: &Path, name: &str, value: &str) -> Result<()> {
     }
     atomic(path, out.as_bytes())?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    ENV_CACHE.invalidate();
     Ok(())
 }
 
 pub fn key(name: &str) -> Result<Option<String>> {
-    ensure!(KEY_NAMES.contains(&name), "未知密钥");
-    let candidates = key_env_vars(name);
-    for &var in candidates {
-        if let Ok(v) = env::var(var)
-            && !v.trim().is_empty()
-        {
-            return Ok(Some(v.trim().to_owned()));
-        }
-    }
-    let path = env_file_path()?;
-    read_env_value(&path, candidates)
+    Keys::default().get(name)
 }
 
 pub fn store_key(name: &str, value: &str) -> Result<()> {
@@ -574,9 +601,15 @@ pub fn store_key(name: &str, value: &str) -> Result<()> {
     let path = env_file_path()?;
     write_env_key(&path, name, v)
 }
+const MAX_IMAGE: usize = 8 * 1024 * 1024;
+
+pub async fn read_avatar(dir: &Path) -> std::io::Result<Vec<u8>> {
+    crate::file_cache::read_regular(dir.join("avatar.image"), MAX_IMAGE).await
+}
+
 pub fn image_type(data: &[u8]) -> Result<&'static str> {
     ensure!(
-        !data.is_empty() && data.len() <= 8 * 1024 * 1024,
+        !data.is_empty() && data.len() <= MAX_IMAGE,
         "图片须在 8 MiB 以内"
     );
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -605,8 +638,14 @@ pub fn now() -> u64 {
 }
 
 #[cfg(test)]
+mod cache_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    fn read_env_value(path: &Path, names: &[&str]) -> Result<Option<String>> {
+        Keys::default().file_value(path, names)
+    }
 
     #[test]
     fn existing_settings_gain_defaults_for_new_controls() {

@@ -9,6 +9,7 @@ mod desktop;
 mod dialogue;
 mod director;
 mod douyin;
+mod file_cache;
 mod library;
 mod media;
 mod music;

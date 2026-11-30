@@ -13,8 +13,7 @@ base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream", "http2"] }
-security-framework = "3"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tempfile = "3"
 tower-http = { version = "0.6", features = ["fs"] }
@@ -32,6 +31,9 @@ getrandom = "0.3"
 
 [build-dependencies]
 cc = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 strip = true

@@ -61,11 +61,11 @@ pub fn qa_file_path(english: bool) -> Option<PathBuf> {
 }
 
 pub fn song_titles_file_path(english: bool) -> Option<PathBuf> {
-    Some(
-        resource_root()
-            .ok()?
-            .join(SONG_TITLES[usize::from(english)]),
-    )
+    let root = env::var_os("VORELA_DATA_DIR")
+        .or_else(|| env::var_os("AVATAR3D_DATA_DIR"))
+        .map(PathBuf::from)
+        .or_else(|| resource_root().ok())?;
+    Some(root.join(SONG_TITLES[usize::from(english)]))
 }
 
 pub fn env_file_path() -> Result<PathBuf> {

@@ -13,11 +13,11 @@
 //! Reconnecting is left to the caller, which starts over from step 2.
 
 use super::{
-    Event, Outcome, Target, deliver_gift, events, page,
+    Event, Instant, Outcome, Target, events, page,
     params::{self, Screen},
-    proto::{ChatMessage, ControlMessage, GiftMessage, MemberMessage, PushFrame, Response},
+    proto::{self, ChatMessage, ControlMessage, GiftMessage, MemberMessage, PushFrame, Response},
     sign::{WebsocketSigner, a_bogus_at},
-    status,
+    status, wait_with_combos,
 };
 use crate::state::App;
 use futures_util::{SinkExt, StreamExt};
@@ -25,10 +25,11 @@ use prost::Message as _;
 use std::{
     collections::BTreeMap,
     io::Read,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
-    connect_async,
+    WebSocketStream, connect_async,
     tungstenite::{self, Message, client::IntoClientRequest, http::HeaderValue},
 };
 
@@ -526,8 +527,9 @@ impl Session {
 }
 
 /// A decoded webcast message as an audience event.
-fn event(method: &str, payload: &[u8]) -> Option<Event> {
-    match method {
+fn event(msg: &proto::Message) -> Option<Event> {
+    let payload = msg.payload.as_slice();
+    match msg.method.as_str() {
         "WebcastChatMessage" => {
             let m = ChatMessage::decode(payload).ok()?;
             let user = m.user.unwrap_or_default();
@@ -551,8 +553,13 @@ fn event(method: &str, payload: &[u8]) -> Option<Event> {
         "WebcastGiftMessage" => {
             let m = GiftMessage::decode(payload).ok()?;
             let user = m.user.unwrap_or_default();
+            let msg_id = m
+                .common
+                .map(|c| c.msg_id)
+                .filter(|&id| id != 0)
+                .unwrap_or(msg.msg_id);
             events::gift(events::GiftFields {
-                msg_id: m.common.map(|c| c.msg_id.to_string()),
+                msg_id: (msg_id != 0).then(|| msg_id.to_string()),
                 nickname: &user.nickname,
                 viewer: user.viewer(),
                 name: &m.gift.unwrap_or_default().name,
@@ -607,30 +614,28 @@ fn decode(session: &mut Session, frame: &PushFrame) -> Result<Decoded, String> {
             }
             continue;
         }
-        out.events.extend(event(&msg.method, &msg.payload));
+        out.events.extend(event(msg));
     }
     Ok(out)
 }
 
 /// Follows the room until it ends, the connection drops or the settings change.
-pub(super) async fn listen(app: &App, target: &Target) -> Outcome {
+pub(super) async fn listen(app: &App, target: &Target, combos: &mut super::Combos) -> Outcome {
     let mut session = match Session::new(target) {
         Ok(s) => s,
         Err(e) => return Outcome::Failed(e),
     };
     status(app, format!("正在连接抖音直播间 {}", target.room));
     let setup = async {
-        match session.identify().await {
-            Err(e) => Err(e),
-            Ok(()) => {
-                session.fetch_im().await;
-                Ok(())
-            }
-        }
+        session.identify().await?;
+        session.fetch_im().await;
+        Ok(())
     };
+    let change = super::target_change(app, Some(target));
+    tokio::pin!(change);
     let setup = tokio::select! {
-        _ = app.quit.cancelled() => return Outcome::Quit,
-        r = setup => r,
+        outcome = &mut change => return outcome,
+        r = wait_with_combos(app, combos, setup) => r,
     };
     match setup {
         Ok(()) => (),
@@ -659,7 +664,11 @@ pub(super) async fn listen(app: &App, target: &Target) -> Outcome {
             request.headers_mut().insert(k, value);
         }
     }
-    let connected = tokio::time::timeout(Duration::from_secs(10), connect_async(request)).await;
+    let handshake = tokio::time::timeout(Duration::from_secs(10), connect_async(request));
+    let connected = tokio::select! {
+        outcome = &mut change => return outcome,
+        result = wait_with_combos(app, combos, handshake) => result,
+    };
     let (ws, response) = match connected {
         Ok(Ok(ok)) => ok,
         Ok(Err(tungstenite::Error::Http(resp))) => {
@@ -689,79 +698,98 @@ pub(super) async fn listen(app: &App, target: &Target) -> Outcome {
         },
     );
 
-    receive_frames(app, target, session, ws).await
+    receive_frames(app, session, ws, change, combos).await
+}
+
+/// Acknowledge the preceding frame and send heartbeats while waiting for the next read.
+async fn read_frame(
+    ws: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    ack: Option<Vec<u8>>,
+    next_heartbeat: &mut Instant,
+    heartbeat: Duration,
+) -> Result<Message, Outcome> {
+    if let Some(ack) = ack {
+        ws.send(Message::binary(ack))
+            .await
+            .map_err(|e| Outcome::Lost(format!("发送确认失败：{e}")))?;
+    }
+    loop {
+        tokio::select! {
+            frame = ws.next() => return match frame {
+                Some(Ok(frame)) => Ok(frame),
+                Some(Err(e)) => Err(Outcome::Lost(format!("弹幕连接出错：{e}"))),
+                None => Err(Outcome::Lost("抖音断开了弹幕连接".into())),
+            },
+            _ = tokio::time::sleep_until(*next_heartbeat) => {
+                ws.send(Message::binary(PushFrame::heartbeat()))
+                    .await
+                    .map_err(|e| Outcome::Lost(format!("发送心跳失败：{e}")))?;
+                *next_heartbeat = Instant::now() + heartbeat.max(MIN_HEARTBEAT);
+            }
+        }
+    }
 }
 
 async fn receive_frames(
     app: &App,
-    target: &Target,
     mut session: Session,
-    ws: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    mut ws: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    change: impl Future<Output = Outcome>,
+    combos: &mut super::Combos,
 ) -> Outcome {
-    let (mut sink, mut stream) = ws.split();
-    let mut combos = super::Combos::default();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tokio::pin!(change);
     let mut next_heartbeat = Instant::now();
-    let mut last_read = Instant::now();
+    let mut read_deadline = next_heartbeat + READ_TIMEOUT;
+    let mut ack = None;
     let outcome = loop {
-        tokio::select! {
-            _ = app.quit.cancelled() => break Outcome::Quit,
-            _ = tick.tick() => {
-                for gift in combos.due(Instant::now()) {
-                    deliver_gift(app, gift);
-                }
-                if Target::of(app).as_ref() != Some(target) {
-                    break Outcome::Changed;
-                }
-                if last_read.elapsed() > READ_TIMEOUT {
-                    break Outcome::Lost("弹幕连接 70 秒没有数据".into());
-                }
-                if Instant::now() >= next_heartbeat {
-                    if let Err(e) = sink.send(Message::binary(PushFrame::heartbeat())).await {
-                        break Outcome::Lost(format!("发送心跳失败：{e}"));
-                    }
-                    next_heartbeat = Instant::now() + session.heartbeat.max(MIN_HEARTBEAT);
-                }
+        let read = read_frame(&mut ws, ack.take(), &mut next_heartbeat, session.heartbeat);
+        let message = tokio::select! {
+            biased;
+            outcome = &mut change => break outcome,
+            _ = tokio::time::sleep_until(read_deadline) => {
+                combos.flush_due(app, Instant::now());
+                break Outcome::Lost("弹幕连接 70 秒没有数据".into());
             }
-            frame = stream.next() => {
-                last_read = Instant::now();
-                let data = match frame {
-                    None => break Outcome::Lost("抖音断开了弹幕连接".into()),
-                    Some(Err(e)) => break Outcome::Lost(format!("弹幕连接出错：{e}")),
-                    Some(Ok(Message::Close(c))) => {
-                        let why = c.map(|c| format!("（{}）", u16::from(c.code))).unwrap_or_default();
-                        break Outcome::Lost(format!("抖音关闭了弹幕连接{why}"));
-                    }
-                    Some(Ok(Message::Binary(data))) if !data.is_empty() => data,
-                    Some(Ok(_)) => continue,
-                };
-                let Ok(frame) = PushFrame::decode(data.as_ref()) else { continue };
-                if frame.payload_type != "msg" {
-                    continue;
-                }
-                let Ok(decoded) = decode(&mut session, &frame) else { continue };
-                if let Some(ack) = decoded.ack
-                    && let Err(e) = sink.send(Message::binary(ack)).await
-                {
-                    break Outcome::Lost(format!("发送确认失败：{e}"));
-                }
-                for e in decoded.events {
-                    super::handle(app, &mut combos, e);
-                }
-                if decoded.ended {
-                    break Outcome::Offline("直播已结束，开播后自动接入".into());
-                }
+            result = wait_with_combos(app, combos, read) => match result {
+                Ok(message) => message,
+                Err(outcome) => break outcome,
+            },
+        };
+        read_deadline = Instant::now() + READ_TIMEOUT;
+        let frame = match message {
+            Message::Close(c) => {
+                let why = c
+                    .map(|c| format!("（{}）", u16::from(c.code)))
+                    .unwrap_or_default();
+                break Outcome::Lost(format!("抖音关闭了弹幕连接{why}"));
             }
+            Message::Binary(data) => PushFrame::decode(data).ok(),
+            _ => None,
+        };
+        let Some(frame) = frame.filter(|f| f.payload_type == "msg") else {
+            continue;
+        };
+        let Ok(decoded) = decode(&mut session, &frame) else {
+            continue;
+        };
+        for event in decoded.events {
+            super::handle(app, combos, event);
+        }
+        ack = decoded.ack;
+        if decoded.ended {
+            break Outcome::Offline("直播已结束，开播后自动接入".into());
         }
     };
-    for gift in combos.drain() {
-        deliver_gift(app, gift);
-    }
-    let _ = sink.close().await;
-    outcome
+    combos.flush_open(app, Instant::now());
+    let close = async {
+        if let Some(ack) = ack {
+            ws.send(Message::binary(ack)).await?;
+        }
+        SinkExt::close(&mut ws).await
+    };
+    let close = tokio::time::timeout_at(read_deadline, close);
+    wait_with_combos(app, combos, super::close_socket(outcome, change, close)).await
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

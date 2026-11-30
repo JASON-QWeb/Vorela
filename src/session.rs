@@ -99,31 +99,30 @@ fn reset_view(app: &App, keep_events: bool) {
     lock(&app.seen).clear();
     lock(&app.screen).tone = None;
     let mut view = lock(&app.view);
-    let kept_events = if keep_events {
-        view.events.clone()
-    } else {
-        Default::default()
-    };
-    let bgm_playing = view.bgm_playing;
-    let current_bgm = view.current_bgm.clone();
+    if !keep_events {
+        view.clear_events();
+    }
     *view = View {
         phase: "starting".into(),
         message: "正在创建云端会话".into(),
         started: now(),
-        events: kept_events,
-        bgm_playing,
-        current_bgm,
+        events: std::mem::take(&mut view.events),
+        events_seq: view.events_seq,
+        bgm_playing: view.bgm_playing,
+        current_bgm: std::mem::take(&mut view.current_bgm),
         ..View::default()
     };
     drop(view);
     media.changed(&[crate::media::Part::Bgm]);
 }
+
 async fn release_run(core: &App) {
     let _g = core.gate.lock().await;
     let mut media = crate::media::Media::lock(core);
     {
         let mut sc = lock(&core.screen);
         sc.rtc = None;
+        sc.poster = None;
         sc.song = None;
     }
     {
@@ -151,7 +150,7 @@ pub async fn start(app: &App, keep_events: bool) -> Result<()> {
     );
     let k = key("vidu")?.context("请先在设置中保存 Vidu 密钥")?;
     let cfg = app.config();
-    let body = vidu::create_body(app, &cfg)?;
+    let body = vidu::create_body(app, &cfg).await?;
     let (run, rx) = Run::new();
     let mut supervisor = lock(&app.session_task);
     {
@@ -371,4 +370,23 @@ pub fn stop(app: &App) -> Result<()> {
     r.stop.cancel();
     crate::dance::gifts::discard(app, &r, false);
     Ok(())
+}
+
+#[cfg(test)]
+mod view_tests {
+    #[test]
+    fn session_start_preserves_or_advances_the_event_sequence() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = crate::state::Inner::new(dir.path().into())?;
+        app.event("log", "before start");
+        super::reset_view(&app, true);
+        assert_eq!(app.snapshot().events.len(), 1);
+        assert_eq!(app.snapshot().events_seq, 1);
+        super::reset_view(&app, false);
+        assert!(app.snapshot().events.is_empty());
+        assert_eq!(app.snapshot().events_seq, 2);
+        app.event("log", "after start");
+        assert_eq!(app.snapshot().events_seq, 3);
+        Ok(())
+    }
 }

@@ -1,6 +1,6 @@
 use crate::{
     audio::{checked, limited},
-    config::{Settings, image_uri},
+    config::{Settings, image_uri, read_avatar},
     state::{App, Rtc},
 };
 use anyhow::{Context, Result, ensure};
@@ -28,14 +28,15 @@ pub struct Created {
     pub id: String,
     pub rtc: Option<Rtc>,
 }
-pub fn create_body(app: &App, c: &Settings) -> Result<Value> {
+pub async fn create_body(app: &App, c: &Settings) -> Result<Value> {
     let mut b = json!({"model":"vidu-s2","resolution":c.resolution,
         "managed_rtc":{"provider":"trtc","enable_recording":c.recording},
         "action":{"enabled":true,"library_id":if c.action_library.trim().is_empty(){"0"}else{c.action_library.trim()}}});
     if !c.avatar_id.trim().is_empty() {
         b["avatar_id"] = json!(c.avatar_id.trim());
     } else {
-        let data = std::fs::read(app.dir.join("avatar.image"))
+        let data = read_avatar(&app.dir)
+            .await
             .context("请上传自己的角色图或填写 avatar_id")?;
         b["image_uri"] = json!(image_uri(&data)?);
     }

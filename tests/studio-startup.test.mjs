@@ -1,24 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { studioDocument } from "./helpers/studio-document.mjs";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
-
-function studioDocument() {
-  const nodes = new Map();
-  const element = () => ({
-    value: "", dataset: {}, options: [], classList: { toggle() {} },
-    querySelectorAll: () => [], addEventListener() {}, removeAttribute() {},
-    append() {}, add(option) { this.options.push(option); },
-    replaceChildren() { this.options = []; },
-  });
-  const getElementById = id => {
-    if (!nodes.has(id)) nodes.set(id, element());
-    return nodes.get(id);
-  };
-  getElementById("settings").elements = { namedItem: getElementById };
-  return { getElementById, createElement: element, querySelectorAll: () => [] };
-}
 
 test("Studio polls and loads healthy catalogs while another catalog fails or is still pending", async t => {
   const document = studioDocument(), node = document.getElementById;

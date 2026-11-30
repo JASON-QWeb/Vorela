@@ -5,38 +5,64 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
-const SDK_HASH: &str = "ly1Gkjo/1LyiaAdx8mfZ4N/BpBIgFNVQK4FvKp25yli3N1IZPzfrEXSU/7ijlVfr";
+pub const SDK_HASH: &str = "ly1Gkjo/1LyiaAdx8mfZ4N/BpBIgFNVQK4FvKp25yli3N1IZPzfrEXSU/7ijlVfr";
 const SDK_URL: &str = "https://cdn.jsdelivr.net/npm/trtc-sdk-v5@5.21.0/trtc.js";
-pub async fn sdk(app: &App) -> Result<Vec<u8>> {
-    let _g = app.sdk_gate.lock().await;
-    let path = app.dir.join("trtc-5.21.0.js");
-    let valid = |bytes: &[u8]| STANDARD.encode(Sha384::digest(bytes)) == SDK_HASH;
-    if let Ok(b) = fs::read(&path)
-        && valid(&b)
-    {
-        return Ok(b);
-    }
-    let r = app
-        .http
-        .get(SDK_URL)
-        .timeout(Duration::from_secs(25))
-        .send()
-        .await
-        .map_err(|e| e.without_url())?;
-    let b = limited(checked(r, "RTC SDK 下载").await?, 4_000_000).await?;
-    ensure!(valid(&b), "RTC SDK 完整性校验未通过");
-    config::atomic(&path, &b)?;
-    Ok(b)
+const SDK_LIMIT: usize = 4_000_000;
+pub async fn sdk(app: &App) -> Result<Bytes> {
+    cached_sdk(app, SDK_URL, SDK_HASH).await
+}
+
+async fn cached_sdk(app: &App, url: &str, hash: &'static str) -> Result<Bytes> {
+    let bytes = app
+        .sdk_gate
+        .get_or_try_init(|| async {
+            let path = app.dir.join("trtc-5.21.0.js");
+            match crate::file_cache::read_regular(path.clone(), SDK_LIMIT).await {
+                Ok(bytes) => {
+                    if let Ok(verified) = verify_sdk(bytes, hash).await {
+                        return Ok(verified);
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::FileTooLarge) => (),
+                Err(e) => return Err(e.into()),
+            }
+            let r = app
+                .http
+                .get(url)
+                .timeout(Duration::from_secs(25))
+                .send()
+                .await
+                .map_err(|e| e.without_url())?;
+            let bytes = limited(checked(r, "RTC SDK 下载").await?, SDK_LIMIT).await?;
+            let verified = verify_sdk(bytes, hash).await?;
+            config::atomic_async(path, verified.clone()).await?;
+            Ok::<_, anyhow::Error>(verified)
+        })
+        .await?;
+    Ok(bytes.clone())
+}
+
+async fn verify_sdk(bytes: Vec<u8>, hash: &'static str) -> Result<Bytes> {
+    tokio::task::spawn_blocking(move || {
+        ensure!(
+            STANDARD.encode(Sha384::digest(&bytes)) == hash,
+            "RTC SDK 完整性校验未通过"
+        );
+        Ok(Bytes::from(bytes))
+    })
+    .await?
 }
 
 #[derive(Clone, Copy)]
@@ -315,6 +341,89 @@ fn byte_size(s: &str) -> Option<u64> {
 mod tests {
     use super::{package_progress, startup_progress};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn sdk_checks_integrity_coalesces_downloads_and_reuses_verified_bytes()
+    -> anyhow::Result<()> {
+        use super::*;
+        use crate::state::Inner;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        // SHA-384 of the standard "abc" digest test vector.
+        const HASH: &str = "ywB1P0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP/W+2AhgcroefMI1i67KE0yCWn";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let route = axum::routing::get({
+            let calls = calls.clone();
+            move || {
+                let attempt = calls.fetch_add(1, Ordering::Relaxed);
+                async move { if attempt < 2 { "corrupt" } else { "abc" } }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/sdk", listener.local_addr()?);
+        let server = tokio::spawn(
+            axum::serve(listener, axum::Router::new().route("/sdk", route)).into_future(),
+        );
+        let dir = tempfile::tempdir()?;
+        let app = Inner::new(dir.path().into())?;
+        let path = dir.path().join("trtc-5.21.0.js");
+        fs::create_dir(&path)?;
+        assert!(cached_sdk(&app, &url, HASH).await.is_err());
+        fs::remove_dir(&path)?;
+        std::os::unix::fs::symlink("/dev/null", &path)?;
+        assert!(cached_sdk(&app, &url, HASH).await.is_err());
+        fs::remove_file(&path)?;
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        fs::write(&path, "damaged local copy")?;
+        assert!(cached_sdk(&app, &url, HASH).await.is_err());
+        assert!(app.sdk_gate.get().is_none());
+        assert_eq!(fs::read(&path)?, b"damaged local copy");
+        fs::File::create(&path)?.set_len(SDK_LIMIT as u64 + 1)?;
+        assert!(cached_sdk(&app, &url, HASH).await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(fs::metadata(&path)?.len(), 4_000_001);
+        assert!(app.sdk_gate.get().is_none());
+        let (a, b) = tokio::try_join!(cached_sdk(&app, &url, HASH), cached_sdk(&app, &url, HASH))?;
+        assert_eq!(a.as_ptr(), b.as_ptr());
+        assert_eq!(fs::read(&path)?, b"abc");
+        // Another App initializes from its own local file with the network unavailable.
+        server.abort();
+        let other_dir = tempfile::tempdir()?;
+        let other = Inner::new(other_dir.path().into())?;
+        fs::copy(&path, other.dir.join("trtc-5.21.0.js"))?;
+        assert_eq!(cached_sdk(&other, &url, HASH).await?.as_ref(), b"abc");
+        fs::remove_file(&path)?;
+        assert_eq!(cached_sdk(&app, &url, HASH).await?.as_ptr(), a.as_ptr());
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        check_warm_sdk_revalidation(&app).await?;
+        Ok(())
+    }
+
+    async fn check_warm_sdk_revalidation(app: &crate::state::App) -> anyhow::Result<()> {
+        use axum::http::{StatusCode, header};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(
+            axum::serve(listener, crate::server::router(app.clone(), port)).into_future(),
+        );
+        let tag = format!(r#""sha384-{}""#, super::SDK_HASH);
+        for matcher in ["*", &tag] {
+            let response = app
+                .http
+                .get(format!("http://127.0.0.1:{port}/sdk/trtc.js"))
+                .header(header::IF_NONE_MATCH, matcher)
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(response.headers()[header::ETAG], tag);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+            assert!(response.bytes().await?.is_empty());
+        }
+        server.abort();
+        Ok(())
+    }
 
     #[test]
     fn reads_startup_step_from_progress_file() {

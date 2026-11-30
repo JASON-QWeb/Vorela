@@ -1,4 +1,5 @@
 import { loadDances, paintDance } from "./studio-dance.js";
+import { monitorFrames } from "./studio-monitor.js";
 import { setupOnlineBgm, paintOnlineBgm, loadBgm as loadBgmList } from "./online-bgm.js";
 import { t, tr, lang, setLang } from "./i18n.js";
 import {
@@ -26,8 +27,10 @@ let mode = "say",
   avatarUrl = "",
   frameUrl = "",
   timer = 0,
-  collecting = false,
+  statusRequest = null,
   visibleConfig = false;
+const monitor = monitorFrames(request, url => { frameUrl = url; showPoster(); });
+let eventsStamp, audienceRows;
 const names = {
   idle: "待机",
   starting: "连线中",
@@ -61,7 +64,8 @@ function tab(id) {
   });
   el("config").hidden = !visibleConfig;
   el("desk").hidden = visibleConfig;
-  if (visibleConfig) {
+  if (visibleConfig && state) void monitor.sync(state, false);
+  if (visibleConfig && !document.hidden) {
     voiceStatus();
     obsApp();
     obsStream();
@@ -93,8 +97,10 @@ function timespan(ms) {
 
 function showPoster() {
   const source = frameUrl || avatarUrl;
-  if (source && el("poster").src !== source) el("poster").src = source;
-  el("poster").hidden = !source;
+  const poster = el("poster");
+  if (!source) poster.removeAttribute("src");
+  else if (poster.src !== source) poster.src = source;
+  poster.hidden = !source;
   el("screenEmpty").hidden = !!source;
   const screenBox = el("screenBox");
   if (screenBox) screenBox.dataset.hasFrame = String(!!source);
@@ -128,17 +134,22 @@ async function refreshAvatar() {
 
 function paintEvents(v) {
   const events = v.events;
+  const stamp = v.events_seq ?? JSON.stringify(events);
+  if (stamp === eventsStamp) return;
+  eventsStamp = stamp;
   el("eventCount").textContent = events.length ? t("{0} 条", events.length) : "";
   el("clearEvents").hidden = !events.length;
   paintFeed(el("events"), events, t("暂无直播事件"));
   const audience = events.filter((event) => /·(?:弹幕|礼物)$/.test(event.kind));
+  if (audienceRows?.length === audience.length && audience.every((row, i) => {
+    const previous = audienceRows[i];
+    return row.at === previous.at && row.kind === previous.kind && row.text === previous.text;
+  })) return;
+  audienceRows = audience;
   paintFeed(el("audienceFeed"), audience, t("等待弹幕或礼物"));
 }
 
 function paintFeed(list, events, emptyLabel) {
-  const stamp = JSON.stringify(events);
-  if (list.dataset.stamp === stamp) return;
-  list.dataset.stamp = stamp;
   list.replaceChildren();
   if (!events.length) {
     const empty = document.createElement("div");
@@ -203,6 +214,11 @@ function bgmLabel(v) {
 }
 
 function paint(v) {
+  if (state && state.boot_id !== v.boot_id) {
+    eventsStamp = undefined;
+    audienceRows = undefined;
+    monitor.clear();
+  }
   state = v;
   paintOnlineBgm(v);
   const live = v.phase === "live";
@@ -250,37 +266,32 @@ function paint(v) {
   paintMetrics(v);
   el("recovery").hidden = v.phase !== "unconfirmed";
   el("recordRow").hidden = !(v.phase === "ended" && configuration?.settings.recording);
-  if (!live && !v.dance?.started && frameUrl) {
-    URL.revokeObjectURL(frameUrl);
-    frameUrl = "";
-    showPoster();
-  }
   paintEvents(v);
 }
 
-async function tick() {
-  if (collecting) return;
-  collecting = true;
+async function tick(refresh = false) {
+  if (statusRequest && !refresh) return;
+  statusRequest?.abort();
+  const poll = statusRequest = new AbortController();
   try {
-    const v = await api("/api/status");
+    const v = await api("/api/status", undefined, "GET", poll.signal);
+    if (poll.signal.aborted) return;
     paint(v);
     timer++;
-    if ((v.phase === "live" || v.dance?.started) && !visibleConfig && timer % 2 === 0) {
-      const r = await request("/api/monitor");
-      if (frameUrl) URL.revokeObjectURL(frameUrl);
-      frameUrl = r.status === 204 ? "" : URL.createObjectURL(await r.blob());
-      showPoster();
-    }
-    if (visibleConfig && (servicesStarting || timer % 6 === 0)) await voiceStatus();
-    if (visibleConfig && timer % 4 === 0) void obsStream();
+    if (document.hidden) monitor.cancel();
+    void monitor.sync(v, !document.hidden && !visibleConfig);
+    if (document.hidden) return;
+    if (visibleConfig && (refresh || servicesStarting || timer % 6 === 0)) await voiceStatus();
+    if (!document.hidden && !poll.signal.aborted && visibleConfig && (refresh || timer % 4 === 0)) void obsStream();
   } catch (e) {
+    if (poll.signal.aborted) return;
     el("phase").textContent = t("本机连接中断");
     el("lamp").className = "warn";
     el("message").textContent = e.message;
     el("send").disabled = true;
     el("start").disabled = true;
   } finally {
-    collecting = false;
+    if (statusRequest === poll) statusRequest = null;
   }
 }
 
@@ -764,6 +775,10 @@ if (!token) {
   el("phase").textContent = t("需要本机授权");
   el("lamp").className = "warn";
 } else {
+  document.addEventListener?.("visibilitychange", () => {
+    if (document.hidden) monitor.cancel();
+    else void tick(true);
+  });
   setInterval(tick, 1200);
   void tick();
   const errors = [];

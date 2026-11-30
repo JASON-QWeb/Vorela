@@ -132,8 +132,13 @@ pub fn routes() -> Router<App> {
         .merge(crate::dance::routes())
 }
 async fn status(State(app): S) -> Json<Value> {
-    let mut v = json!(app.snapshot());
+    let view = app.snapshot();
+    let mut v = json!(&view);
     let s = lock(&app.screen);
+    let (source, frame) = s.monitor(&view.live_id);
+    v["boot_id"] = json!(app.boot_id);
+    v["monitor_seq"] = json!(frame.map_or(0, |f| f.seq));
+    v["monitor_source"] = json!(source);
     v["bgm_requests"] = json!(s.bgm_requests.iter().map(|t| &t.title).collect::<Vec<_>>());
     v["dance"] = json!(
         s.dance
@@ -145,8 +150,9 @@ async fn status(State(app): S) -> Json<Value> {
 }
 async fn settings(State(app): S) -> Api<Json<Value>> {
     let mut keys = serde_json::Map::new();
+    let mut secrets = config::Keys::default();
     for n in config::KEY_NAMES {
-        keys.insert(n.into(), json!(config::key(n)?.is_some()));
+        keys.insert(n.into(), json!(secrets.get(n)?.is_some()));
     }
     let cfg = app.config();
     Ok(Json(
@@ -169,7 +175,7 @@ async fn update(State(app): S, Json(c): Json<Settings>) -> Api<Json<Value>> {
     config::write_json(&app.dir.join("settings.json"), &c)?;
     {
         let mut media = crate::media::Media::lock(&app);
-        *lock(&app.conf) = c;
+        app.set_config(c);
         media.changed(&[crate::media::Part::Bgm]);
     }
     Ok(ok())
@@ -211,31 +217,41 @@ struct Secret {
 async fn secret(State(app): S, Path(n): Path<String>, Json(v): Json<Secret>) -> Api<Json<Value>> {
     let _g = app.gate.lock().await;
     busy(&app)?;
-    config::store_key(&n, &v.value)?;
+    app.store_key(&n, &v.value)?;
     Ok(ok())
 }
 async fn upload(State(app): S, b: Bytes) -> Api<Json<Value>> {
     let _g = app.gate.lock().await;
     busy(&app)?;
     config::image_type(&b)?;
-    config::atomic(&app.dir.join("avatar.image"), &b)?;
+    config::atomic_async(app.dir.join("avatar.image"), b).await?;
     Ok(ok())
 }
 async fn remove(State(app): S) -> Api<Json<Value>> {
-    let _g = app.gate.lock().await;
-    busy(&app)?;
-    let p = app.dir.join("avatar.image");
-    if p.exists() {
-        std::fs::remove_file(p).context("无法移除角色图")?;
-    }
+    // An OS unlink can outlive its awaiting request. Keep both permits until it finishes.
+    tokio::spawn(async move {
+        let _g = app.gate.lock().await;
+        let _request = app.http_gate.try_read().context("Vorela 正在退出")?;
+        ensure!(!app.quit.is_cancelled(), "Vorela 正在退出");
+        busy(&app)?;
+        match tokio::fs::remove_file(app.dir.join("avatar.image")).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).context("无法移除角色图"),
+        }
+    })
+    .await
+    .context("无法移除角色图")??;
     Ok(ok())
 }
 async fn avatar(State(app): S) -> Api<Response> {
-    let p = app.dir.join("avatar.image");
-    if !p.exists() {
-        return Ok(StatusCode::NOT_FOUND.into_response());
-    }
-    let b = std::fs::read(p).context("无法读取角色图")?;
+    let b = match config::read_avatar(&app.dir).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        Err(e) => return Err(anyhow::Error::new(e).context("无法读取角色图").into()),
+    };
     Ok(asset(config::image_type(&b)?, b))
 }
 #[derive(Deserialize, Default)]
@@ -249,7 +265,7 @@ async fn start(State(app): S, q: Option<Json<StartReq>>) -> Api<Json<Value>> {
     Ok(ok())
 }
 async fn events_clear(State(app): S) -> Api<Json<Value>> {
-    lock(&app.view).events.clear();
+    lock(&app.view).clear_events();
     lock(&app.seen).clear();
     Ok(ok())
 }
@@ -391,51 +407,84 @@ async fn quit(State(app): S) -> Api<Json<Value>> {
     app.quit.cancel();
     Ok(ok())
 }
-async fn sdk(State(app): S) -> Api<Response> {
-    Ok(asset(
-        "text/javascript; charset=utf-8",
-        services::sdk(&app).await?,
-    ))
+async fn sdk(State(app): S, headers: axum::http::HeaderMap) -> Api<Response> {
+    static TAG: std::sync::LazyLock<HeaderValue> = std::sync::LazyLock::new(|| {
+        HeaderValue::try_from(format!(r#""sha384-{}""#, services::SDK_HASH)).unwrap()
+    });
+    let bytes = services::sdk(&app).await?;
+    if let Some(response) = crate::server::revalidate(&headers, &TAG) {
+        return Ok(response);
+    }
+    let response = asset("text/javascript; charset=utf-8", bytes);
+    Ok(crate::server::with_etag(response, &TAG))
 }
 
 async fn frame(
     State(app): S,
     Path((client, id)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
     b: Bytes,
 ) -> Api<Json<Value>> {
     if b.len() > 180_000 || !b.starts_with(&[255, 216, 255]) {
         return Err(anyhow::anyhow!("监看帧无效").into());
     }
     let current = lock(&app.view).live_id.clone();
+    let claim = headers
+        .get("x-stage-claim-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| uuid::Uuid::parse_str(v).ok())
+        .context("输出端已切换")?;
     let mut sc = lock(&app.screen);
-    if sc.lease == client
-        && let Some(d) = sc
-            .dance
-            .as_mut()
-            .filter(|d| Some(d.id) == uuid::Uuid::parse_str(&id).ok())
+    if sc.lease != client
+        || sc.claim_id != Some(claim)
+        || sc
+            .seen
+            .is_none_or(|seen| seen.elapsed() >= crate::dance::LEASE)
     {
-        d.poster = Some((config::now(), b));
-        return Ok(ok());
-    }
-    if sc.lease != client || sc.rtc.is_none() || current != id {
         return Err(anyhow::anyhow!("输出端已切换").into());
     }
-    sc.poster = Some((config::now(), b));
+    let seq = sc.monitor_seq + 1;
+    let poster = |source| {
+        Some(crate::state::MonitorFrame {
+            seq,
+            source,
+            at: tokio::time::Instant::now(),
+            bytes: b,
+        })
+    };
+    if let Some(d) = sc
+        .dance
+        .as_mut()
+        .filter(|d| Some(d.id) == uuid::Uuid::parse_str(&id).ok())
+    {
+        d.poster = poster(crate::state::MonitorFrame::dance_source(claim, d.id));
+        // Returning from this dance must not redisplay an older RTC frame.
+        sc.poster = None;
+    } else if sc.rtc.is_some() && current == id {
+        sc.poster = poster(crate::state::MonitorFrame::rtc_source(claim, &id));
+    } else {
+        return Err(anyhow::anyhow!("输出端已切换").into());
+    }
+    sc.monitor_seq = seq;
     Ok(ok())
 }
 async fn monitor(State(app): S) -> Response {
+    let live_id = lock(&app.view).live_id.clone();
     let sc = lock(&app.screen);
-    let poster = sc
-        .dance
-        .as_ref()
-        .and_then(|d| d.poster.as_ref())
-        .or_else(|| sc.poster.as_ref().filter(|_| sc.rtc.is_some()));
-    if let Some((at, b)) = poster
-        && config::now().saturating_sub(*at) < 6500
-    {
-        return asset("image/jpeg", b.clone());
+    let (source, frame) = sc.monitor(&live_id);
+    let mut response = if let Some(frame) = frame {
+        let mut response = asset("image/jpeg", frame.bytes.clone());
+        response
+            .headers_mut()
+            .insert("x-monitor-seq", frame.seq.into());
+        response
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    };
+    if let Some(source) = source.and_then(|id| HeaderValue::try_from(id).ok()) {
+        response.headers_mut().insert("x-monitor-source", source);
     }
-    StatusCode::NO_CONTENT.into_response()
+    response
 }
 
 async fn balance(State(app): S) -> Api<Json<Value>> {
@@ -480,13 +529,13 @@ impl Obs {
         }
         let _g = app.gate.lock().await;
         if new_password {
-            config::store_key("obs", &self.password)?;
+            app.store_key("obs", &self.password)?;
         }
         if new_port {
             let mut c = app.config();
             c.obs_port = self.port;
             config::write_json(&app.dir.join("settings.json"), &c)?;
-            *lock(&app.conf) = c;
+            app.set_config(c);
         }
         Ok(())
     }
@@ -677,7 +726,7 @@ async fn audio_live(State(app): S, Json(q): Json<AudioLiveUpdate>) -> Api<Json<V
     let song_vol = cfg.song_volume as f32 / 100.0;
     config::write_json(&app.dir.join("settings.json"), &cfg)?;
     let mut media = crate::media::Media::lock(&app);
-    *lock(&app.conf) = cfg;
+    app.set_config(cfg);
     if let Some(s) = lock(&app.screen).song.as_mut() {
         s.volume = song_vol;
     }

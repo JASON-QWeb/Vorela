@@ -2,6 +2,55 @@ use super::*;
 use flate2::{Compression, write::GzEncoder};
 use std::io::Write;
 
+pub(in crate::douyin) async fn receive_test_frames(
+    app: &App,
+    socket: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    combos: &mut crate::douyin::Combos,
+) -> Outcome {
+    let target = Target::of(app).unwrap();
+    receive_frames(
+        app,
+        Session::new(&target).unwrap(),
+        socket,
+        crate::douyin::target_change(app, Some(&target)),
+        combos,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn builtin_socket_wakes_for_a_room_change_while_waiting_for_data() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = crate::state::Inner::new(dir.path().into())?;
+    let mut cfg = app.config();
+    cfg.live_platform = "douyin".into();
+    cfg.douyin_room = "123".into();
+    app.set_config(cfg.clone());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        tokio_tungstenite::accept_async(socket).await.unwrap()
+    });
+    let (socket, _) = connect_async(format!("ws://{address}")).await?;
+    let mut peer = peer.await?;
+    let task = tokio::spawn({
+        let app = app.clone();
+        async move { receive_test_frames(&app, socket, &mut Default::default()).await }
+    });
+    let heartbeat = tokio::time::timeout(Duration::from_secs(2), peer.next())
+        .await?
+        .unwrap()?;
+    assert!(heartbeat.is_binary());
+    cfg.douyin_room = "456".into();
+    app.set_config(cfg);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_millis(250), task).await??,
+        Outcome::Changed
+    ));
+    Ok(())
+}
+
 #[test]
 fn parses_cookie_pairs_like_the_original() {
     assert_eq!(
@@ -97,6 +146,65 @@ fn decodes_gzip_frames_acks_and_live_end() {
         session.push_url,
         "wss://webcast5-ws-web-lf.douyin.com/webcast/im/push/v2/"
     );
+}
+
+#[test]
+fn gift_frames_fall_back_to_the_envelope_id_and_deduplicate_replays() -> anyhow::Result<()> {
+    use crate::douyin::{handle, proto};
+
+    let target = Target {
+        room: "1".into(),
+        port: 0,
+        program: String::new(),
+        cookie: None,
+    };
+    let mut session = Session::new(&target).unwrap();
+    for (common_id, envelope_id, expected_id) in [
+        (None, 42, Some("42")),
+        (Some(0), 42, Some("42")),
+        (Some(77), 42, Some("77")),
+        (None, 0, None),
+    ] {
+        let gift = GiftMessage {
+            common: common_id.map(|msg_id| proto::Common { msg_id }),
+            gift: Some(proto::GiftStruct {
+                name: "Rose".into(),
+            }),
+            repeat_end: 1,
+            ..Default::default()
+        };
+        let response = Response {
+            messages: vec![proto::Message {
+                method: "WebcastGiftMessage".into(),
+                msg_id: envelope_id,
+                payload: gift.encode_to_vec(),
+            }],
+            ..Default::default()
+        };
+        let frame = PushFrame {
+            payload_type: "msg".into(),
+            payload: response.encode_to_vec(),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir()?;
+        let app = crate::state::Inner::new(dir.path().into())?;
+        let mut combos = Default::default();
+        for _ in 0..2 {
+            let decoded = decode(&mut session, &frame).unwrap();
+            let [Event::Gift(gift)] = decoded.events.as_slice() else {
+                panic!("expected one gift");
+            };
+            assert_eq!(gift.msg_id.as_deref(), expected_id);
+            for event in decoded.events {
+                handle(&app, &mut combos, event);
+            }
+        }
+        assert_eq!(
+            app.snapshot().metrics.inputs,
+            if expected_id.is_some() { 1 } else { 2 }
+        );
+    }
+    Ok(())
 }
 
 #[test]

@@ -20,7 +20,7 @@ use serde_json::{
     value::{RawValue, to_raw_value},
 };
 use std::io::Write;
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
@@ -50,7 +50,7 @@ impl Clip {
 pub struct Playback {
     pub id: Uuid,
     #[serde(skip)]
-    pub poster: Option<(u64, bytes::Bytes)>,
+    pub poster: Option<crate::state::MonitorFrame>,
     clip: Clip,
     started: Option<u64>,
     #[serde(skip)]
@@ -93,20 +93,15 @@ fn clip_duration(seconds: f64) -> Option<Duration> {
         .filter(|time| !time.is_zero())
 }
 
-fn catalog(app: &App) -> Result<Vec<Clip>> {
-    let path = app.dir.join("dances.json");
-    if path.exists() {
-        config::read_json(&path)
-    } else {
-        Ok(Vec::new())
-    }
+fn catalog(app: &App) -> Result<Arc<Vec<Clip>>> {
+    app.dances.get()
 }
 fn media_path(app: &App, clip: &Clip) -> PathBuf {
     app.dir
         .join("dances")
         .join(format!("{}.{}", clip.id, clip.ext))
 }
-async fn list(State(app): State<App>) -> Result<Json<Vec<Clip>>, Problem> {
+async fn list(State(app): State<App>) -> Result<Json<Arc<Vec<Clip>>>, Problem> {
     Ok(Json(catalog(&app)?))
 }
 
@@ -199,8 +194,8 @@ async fn save(app: &App, name: &str, body: Body) -> Result<Clip> {
     let mut clips = catalog(app)?;
     let dest = media_path(app, &clip);
     temp.persist(&dest)?;
-    clips.push(clip.clone());
-    if let Err(e) = config::write_json(&app.dir.join("dances.json"), &clips) {
+    Arc::make_mut(&mut clips).push(clip.clone());
+    if let Err(e) = app.dances.save(clips) {
         let _ = std::fs::remove_file(dest);
         return Err(e);
     }
@@ -232,12 +227,12 @@ async fn delete_clips(app: &App, id: Option<Uuid>) -> Result<usize> {
             .iter()
             .position(|c| c.id == id)
             .context("舞蹈视频不存在")?;
-        vec![clips.remove(index)]
+        Arc::new(vec![Arc::make_mut(&mut clips).remove(index)])
     } else {
         std::mem::take(&mut clips)
     };
-    config::write_json(&app.dir.join("dances.json"), &clips)?;
-    for clip in &removed {
+    app.dances.save(clips)?;
+    for clip in removed.iter() {
         let _ = std::fs::remove_file(media_path(app, clip));
     }
     Ok(removed.len())
@@ -246,8 +241,9 @@ async fn delete_clips(app: &App, id: Option<Uuid>) -> Result<usize> {
 async fn play(State(app): State<App>, Path(id): Path<Uuid>) -> Result<Json<Value>, Problem> {
     let _guard = app.library_gate.lock().await;
     let clip = catalog(&app)?
-        .into_iter()
+        .iter()
         .find(|c| c.id == id)
+        .cloned()
         .context("舞蹈视频不存在")?;
     if clip.playable_duration().is_none() {
         return Err(anyhow::anyhow!(

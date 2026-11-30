@@ -353,13 +353,10 @@ fn receive_chat(
             None
         };
         let job = if let Some(title) = requested {
+            let titles = crate::config::SongTitles::load(cfg);
             let local = crate::library::list(app)?
-                .into_iter()
-                .find(|t| {
-                    t.title == title
-                        || crate::config::resolve_song_title(cfg, &t.title)
-                            .eq_ignore_ascii_case(title)
-                })
+                .iter()
+                .find(|t| t.title == title || titles.resolve(&t.title).eq_ignore_ascii_case(title))
                 .map(|t| Job::Track(t.id));
             if local.is_none()
                 && let Err(e) = crate::bgm::audience_request(app, title)

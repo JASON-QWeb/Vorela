@@ -1,6 +1,6 @@
 use super::Settings;
-use crate::paths::song_titles_file_path;
-use std::fs;
+use crate::{file_cache::FileCache, paths::song_titles_file_path};
+use std::{collections::HashMap, io::Read, path::Path, sync::Arc};
 
 fn strip_audio_ext(s: &str) -> &str {
     let trimmed = s.trim().trim_start_matches('\u{feff}').trim();
@@ -148,41 +148,110 @@ pub fn clean_fallback_song_title(raw: &str) -> String {
     }
 }
 
-pub fn resolve_song_title_from_text(raw: &str, mapping_text: Option<&str>) -> String {
-    let stem = strip_audio_ext(raw);
-    if stem.is_empty() {
-        return raw.trim().to_owned();
-    }
-    if let Some(text) = mapping_text {
-        let query_norm = normalize_song_key(stem);
-        let mut normalized_match: Option<&str> = None;
-        for line in text.lines() {
-            if let Some((k, v)) = split_song_mapping_line(line) {
-                if strip_audio_ext(k) == stem {
-                    return v.to_owned();
-                }
-                if normalized_match.is_none() && normalize_song_key(k) == query_norm {
-                    normalized_match = Some(v);
-                }
-            }
+#[derive(Default)]
+pub struct SongTitles {
+    exact: HashMap<String, String>,
+    normalized: HashMap<String, String>,
+}
+
+impl SongTitles {
+    fn parse(text: &str) -> Self {
+        let mut titles = Self::default();
+        for (key, value) in text.lines().filter_map(split_song_mapping_line) {
+            titles
+                .exact
+                .entry(strip_audio_ext(key).to_owned())
+                .or_insert_with(|| value.to_owned());
+            titles
+                .normalized
+                .entry(normalize_song_key(key))
+                .or_insert_with(|| value.to_owned());
         }
-        if let Some(v) = normalized_match {
-            return v.to_owned();
-        }
+        titles
     }
-    clean_fallback_song_title(stem)
+
+    fn from_path(cache: &FileCache<Self>, path: &Path) -> Arc<Self> {
+        const LIMIT: u64 = 256_000;
+        cache
+            .get(path, |file| {
+                if file.metadata()?.len() > LIMIT {
+                    return Ok(Self::default());
+                }
+                let mut text = String::new();
+                file.take(LIMIT + 1).read_to_string(&mut text)?;
+                Ok(if text.len() as u64 <= LIMIT {
+                    Self::parse(&text)
+                } else {
+                    Self::default()
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn load(cfg: &Settings) -> Arc<Self> {
+        static CACHE: FileCache<SongTitles> = FileCache::new();
+        song_titles_file_path(cfg.is_english())
+            .map(|path| Self::from_path(&CACHE, &path))
+            .unwrap_or_default()
+    }
+
+    pub fn resolve(&self, raw: &str) -> String {
+        let stem = strip_audio_ext(raw);
+        if stem.is_empty() {
+            return raw.trim().to_owned();
+        }
+        self.exact
+            .get(stem)
+            .or_else(|| self.normalized.get(&normalize_song_key(stem)))
+            .cloned()
+            .unwrap_or_else(|| clean_fallback_song_title(stem))
+    }
 }
 
 pub fn resolve_song_title(cfg: &Settings, raw: &str) -> String {
-    let mapping = song_titles_file_path(cfg.is_english())
-        .and_then(|p| fs::read_to_string(p).ok())
-        .filter(|s| s.len() <= 256_000);
-    resolve_song_title_from_text(raw, mapping.as_deref())
+    SongTitles::load(cfg).resolve(raw)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn resolve_song_title_from_text(raw: &str, text: Option<&str>) -> String {
+        SongTitles::parse(text.unwrap_or_default()).resolve(raw)
+    }
+    #[test]
+    fn cached_titles_keep_first_matches_and_follow_paths_edits_deletion_and_size_limit()
+    -> anyhow::Result<()> {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("song_titles.txt");
+        let other = dir.path().join("english.txt");
+        let cache = FileCache::new();
+        let read = |p: &Path| SongTitles::from_path(&cache, p);
+        fs::write(
+            &path,
+            "SONG.wav = first normalized\nSong.mp3 = first exact\nSong = later\n",
+        )?;
+        let first = read(&path);
+        assert!(Arc::ptr_eq(&first, &read(&path)));
+        assert_eq!(first.resolve(" Song.flac "), "first exact");
+        assert_eq!(first.resolve("song"), "first normalized");
+        fs::write(&other, "Song = other")?;
+        assert_eq!(read(&other).resolve("Song"), "other");
+        assert_eq!(read(&path).resolve("Song"), "first exact");
+        fs::write(&path, "Song = new")?;
+        assert_eq!(read(&path).resolve("Song"), "new");
+        let mut text = "Song = limit\n#".to_owned();
+        text.extend(std::iter::repeat_n('x', 256_000 - text.len()));
+        fs::write(&path, &text)?;
+        assert_eq!(read(&path).resolve("Song"), "limit");
+        text.push('x');
+        fs::write(&path, text)?;
+        assert_eq!(read(&path).resolve("Song"), "Song");
+        fs::remove_file(&path)?;
+        assert_eq!(read(&path).resolve("Song"), "Song");
+        assert!(Arc::ptr_eq(&read(&path), &read(&path)));
+        Ok(())
+    }
     #[test]
     fn resolves_song_titles_from_mapping_and_fallback() {
         let map = "\

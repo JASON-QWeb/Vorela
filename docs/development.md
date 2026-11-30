@@ -12,7 +12,7 @@ open "dist/Vorela.app"
 
 要分发应用，运行 `./scripts/build-macos.sh --zip`，将生成的 `dist/Vorela.zip` 发给使用者，解压后即可将 App 拖入「应用程序」。脚本最后一个参数可指定输出目录。默认使用本地签名，也可以用 `VORELA_SIGN_IDENTITY` 指定签名身份。
 
-应用包带上项目里已有的中英文角色知识库和曲名映射。移出源码目录后，首次运行会将缺少的文本补入应用数据目录的 `avatars/` 下，此后可以直接编辑。独立安装的 App 从本机应用数据目录读取 `.env`，也可以在「设置」里填写自己的密钥。在仓库里运行 `dist/` 下的 App 时，仍沿用项目的角色文件和密钥。
+应用包带上项目里已有的中英文角色知识库和曲名映射。移出源码目录后，首次运行会将缺少的文本补入应用数据目录的 `avatars/` 下，此后可以直接编辑。独立安装的 App 从本机应用数据目录读取 `.env`，也可以在「设置」里填写自己的密钥。在仓库里运行 `dist/` 下的 App 时，默认沿用项目的角色文件和密钥。显式设置 `VORELA_DATA_DIR` 时，中英文曲名映射从指定目录的 `avatars/` 下读取。
 
 开发时运行 `cargo run --locked` 会打开同一套桌面窗口。服务模式使用 `cargo run --locked -- --no-open`。控制台、OBS 舞台和弹幕接口共用仅本机可访问的端口，用 `VORELA_PORT` 可以修改。数据默认放在 `~/Library/Application Support/Vorela`，用 `VORELA_DATA_DIR` 可以修改。模型权重、导入的音频和上传的角色图都保存在本机。
 

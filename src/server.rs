@@ -1,15 +1,17 @@
 use crate::{api, state::App};
 use axum::{
     Router,
+    body::Body,
     extract::{Request, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{MethodRouter, get},
 };
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-async fn guard(State((app, port)): State<(App, u16)>, req: Request, next: Next) -> Response {
+fn authorize(app: &App, port: u16, req: &Request) -> Result<(), StatusCode> {
     let h = req.headers();
     let host = h
         .get(header::HOST)
@@ -17,12 +19,12 @@ async fn guard(State((app, port)): State<(App, u16)>, req: Request, next: Next) 
         .unwrap_or("");
     let allowed = host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}");
     if !allowed {
-        return StatusCode::FORBIDDEN.into_response();
+        return Err(StatusCode::FORBIDDEN);
     }
     if let Some(origin) = h.get(header::ORIGIN)
         && origin.as_bytes() != format!("http://{host}").as_bytes()
     {
-        return StatusCode::FORBIDDEN.into_response();
+        return Err(StatusCode::FORBIDDEN);
     }
     let path = req.uri().path();
     if path.starts_with("/api/") {
@@ -43,22 +45,30 @@ async fn guard(State((app, port)): State<(App, u16)>, req: Request, next: Next) 
             _ => &app.tokens.admin,
         };
         if !bool::from(candidate.as_bytes().ct_eq(secret.as_bytes())) {
-            return StatusCode::UNAUTHORIZED.into_response();
+            return Err(StatusCode::UNAUTHORIZED);
         }
     } else if req.method() != Method::GET && req.method() != Method::HEAD {
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
-    // This guard covers extraction, uploads and all handler-side disk commits,
-    // including GETs that populate caches. Shutdown cancels pending I/O and
-    // drains the guards before transferring ownership of the data directory.
-    let _request = app.http_gate.read().await;
-    let mut r = tokio::select! {
-        biased;
-        _ = app.quit.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        response = next.run(req) => response,
+    Ok(())
+}
+
+async fn guard(State((app, port)): State<(App, u16)>, req: Request, next: Next) -> Response {
+    let mut r = match authorize(&app, port, &req) {
+        Err(status) => status.into_response(),
+        Ok(()) => {
+            // Drain admitted requests before transferring ownership of the data directory.
+            let _request = app.http_gate.read().await;
+            tokio::select! {
+                biased;
+                _ = app.quit.cancelled() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                response = next.run(req) => response,
+            }
+        }
     };
     let h = r.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     h.insert(
         "x-content-type-options",
@@ -67,11 +77,67 @@ async fn guard(State((app, port)): State<(App, u16)>, req: Request, next: Next) 
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     r
 }
-fn js(s: &'static str) -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        s,
-    )
+fn matches_etag(headers: &HeaderMap, tag: &HeaderValue) -> bool {
+    let mut fields = headers.get_all(header::IF_NONE_MATCH).iter();
+    let Some(first) = fields.next() else {
+        return false;
+    };
+    let mut combined = std::borrow::Cow::Borrowed(first.as_bytes());
+    for field in fields {
+        let list = combined.to_mut();
+        list.push(b',');
+        list.extend_from_slice(field.as_bytes());
+    }
+    let field = combined.trim_ascii();
+    if field == b"*" {
+        return true;
+    }
+    let mut quoted = false;
+    let mut matched = false;
+    for item in field.split(|&byte| {
+        if byte == b'"' {
+            quoted = !quoted;
+        }
+        byte == b',' && !quoted
+    }) {
+        let item = item.trim_ascii();
+        if item == b"*" {
+            return false;
+        }
+        matched |= item.strip_prefix(b"W/").unwrap_or(item) == tag.as_bytes();
+    }
+    matched && !quoted
+}
+
+pub(crate) fn revalidate(headers: &HeaderMap, tag: &HeaderValue) -> Option<Response> {
+    matches_etag(headers, tag).then(|| with_etag(StatusCode::NOT_MODIFIED.into_response(), tag))
+}
+
+pub(crate) fn with_etag(mut response: Response, tag: &HeaderValue) -> Response {
+    response.headers_mut().insert(header::ETAG, tag.clone());
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+fn embedded(mime: &'static str, bytes: &'static [u8]) -> MethodRouter<App> {
+    let tag = HeaderValue::try_from(format!(r#""{:x}""#, Sha256::digest(bytes))).unwrap();
+    get(move |headers: HeaderMap| {
+        let tag = tag.clone();
+        async move {
+            revalidate(&headers, &tag).unwrap_or_else(|| {
+                with_etag(
+                    ([(header::CONTENT_TYPE, mime)], Body::from(bytes)).into_response(),
+                    &tag,
+                )
+            })
+        }
+    })
+}
+
+fn js(source: &'static str) -> MethodRouter<App> {
+    embedded("text/javascript; charset=utf-8", source.as_bytes())
 }
 fn web_assets() -> Router<App> {
     static INDEX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -87,68 +153,46 @@ fn web_assets() -> Router<App> {
             "/stage",
             get(|| async { Html(include_str!("../web/stage.html")) }),
         )
+        .route("/online-bgm.js", js(include_str!("../web/online-bgm.js")))
+        .route("/studio.js", js(include_str!("../web/studio.js")))
         .route(
-            "/online-bgm.js",
-            get(|| async { js(include_str!("../web/online-bgm.js")) }),
+            "/studio-monitor.js",
+            js(include_str!("../web/studio-monitor.js")),
         )
-        .route(
-            "/studio.js",
-            get(|| async { js(include_str!("../web/studio.js")) }),
-        )
-        .route(
-            "/settings.js",
-            get(|| async { js(include_str!("../web/settings.js")) }),
-        )
-        .route(
-            "/i18n.js",
-            get(|| async { js(include_str!("../web/i18n.js")) }),
-        )
-        .route(
-            "/i18n-en.json",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-                    include_str!("../web/i18n-en.json"),
-                )
-            }),
-        )
-        .route(
-            "/stage-dance.js",
-            get(|| async { js(include_str!("../web/stage-dance.js")) }),
-        )
+        .route("/settings.js", js(include_str!("../web/settings.js")))
+        .route("/i18n.js", js(include_str!("../web/i18n.js")))
+        .route("/stage-dance.js", js(include_str!("../web/stage-dance.js")))
         .route(
             "/stage-events.js",
-            get(|| async { js(include_str!("../web/stage-events.js")) }),
+            js(include_str!("../web/stage-events.js")),
         )
         .route(
             "/studio-dance.js",
-            get(|| async { js(include_str!("../web/studio-dance.js")) }),
+            js(include_str!("../web/studio-dance.js")),
         )
+        .route("/stage-song.js", js(include_str!("../web/stage-song.js")))
+        .route("/live-audio.js", js(include_str!("../web/live-audio.js")))
+        .route("/stage.js", js(include_str!("../web/stage.js")))
+        .route("/stage-frame.js", js(include_str!("../web/stage-frame.js")))
         .route(
-            "/stage-song.js",
-            get(|| async { js(include_str!("../web/stage-song.js")) }),
-        )
-        .route(
-            "/live-audio.js",
-            get(|| async { js(include_str!("../web/live-audio.js")) }),
-        )
-        .route(
-            "/stage.js",
-            get(|| async { js(include_str!("../web/stage.js")) }),
+            "/i18n-en.json",
+            embedded(
+                "application/json; charset=utf-8",
+                include_bytes!("../web/i18n-en.json"),
+            ),
         )
         .route(
             "/style.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    concat!(
-                        include_str!("../web/styles/base.css"),
-                        include_str!("../web/styles/studio.css"),
-                        include_str!("../web/styles/settings.css"),
-                        include_str!("../web/styles/dialogs-and-layout.css"),
-                    ),
+            embedded(
+                "text/css; charset=utf-8",
+                concat!(
+                    include_str!("../web/styles/base.css"),
+                    include_str!("../web/styles/studio.css"),
+                    include_str!("../web/styles/settings.css"),
+                    include_str!("../web/styles/dialogs-and-layout.css"),
                 )
-            }),
+                .as_bytes(),
+            ),
         )
         .route(
             "/mark.svg",
@@ -156,12 +200,7 @@ fn web_assets() -> Router<App> {
         )
         .route(
             "/mark.png",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "image/png")],
-                    include_bytes!("../web/mark.png").as_slice(),
-                )
-            }),
+            embedded("image/png", include_bytes!("../web/mark.png")),
         )
 }
 
@@ -175,3 +214,6 @@ pub fn router(app: App, port: u16) -> Router {
         .layer(middleware::from_fn_with_state((app.clone(), port), guard))
         .with_state(app)
 }
+
+#[cfg(test)]
+mod tests;

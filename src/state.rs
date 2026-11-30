@@ -1,5 +1,6 @@
 use crate::{
     config::{self, Settings, Tokens, now},
+    file_cache::Catalog,
     prompt_store,
     session::Run,
 };
@@ -61,6 +62,7 @@ pub struct View {
     pub subtitle_until: u64,
     pub metrics: Metrics,
     pub events: VecDeque<Event>,
+    pub events_seq: u64,
     pub output: String,
     pub input: String,
     /// Douyin comment collector state; empty when no room is set.
@@ -73,6 +75,28 @@ pub struct View {
     pub current_bgm: String,
     pub bgm_status: String,
     pub choreo: bool,
+}
+impl View {
+    pub fn clear_events(&mut self) {
+        self.events.clear();
+        self.events_seq += 1;
+    }
+}
+
+#[derive(Clone)]
+pub struct MonitorFrame {
+    pub seq: u64,
+    pub source: String,
+    pub at: Instant,
+    pub bytes: bytes::Bytes,
+}
+impl MonitorFrame {
+    pub fn dance_source(claim: uuid::Uuid, playback: uuid::Uuid) -> String {
+        format!("dance/{claim}/{playback}")
+    }
+    pub fn rtc_source(claim: uuid::Uuid, live_id: &str) -> String {
+        format!("rtc/{claim}/{live_id}")
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Rtc {
@@ -112,7 +136,8 @@ pub struct Screen {
     pub seen: Option<Instant>,
     pub rtc: Option<Rtc>,
     pub tone: Option<crate::soundcheck::Tone>,
-    pub poster: Option<(u64, bytes::Bytes)>,
+    pub poster: Option<MonitorFrame>,
+    pub monitor_seq: u64,
     pub song: Option<StageSong>,
     pub dance: Option<crate::dance::Playback>,
     pub bgm_enabled: bool,
@@ -123,6 +148,32 @@ pub struct Screen {
     pub bgm_revision: u64,
 }
 impl Screen {
+    pub fn monitor(&self, live_id: &str) -> (Option<String>, Option<&MonitorFrame>) {
+        let Some(claim) = self.claim_id.filter(|_| {
+            self.seen
+                .is_some_and(|seen| seen.elapsed() < crate::dance::LEASE)
+        }) else {
+            return (None, None);
+        };
+        let (source, poster) = if let Some(dance) = &self.dance {
+            (
+                MonitorFrame::dance_source(claim, dance.id),
+                dance.poster.as_ref(),
+            )
+        } else if self.rtc.is_some() && !live_id.is_empty() {
+            (
+                MonitorFrame::rtc_source(claim, live_id),
+                self.poster.as_ref(),
+            )
+        } else {
+            return (None, None);
+        };
+        let frame = poster.filter(|f| {
+            f.source == source && f.at.elapsed() < std::time::Duration::from_millis(6500)
+        });
+        (Some(source), frame)
+    }
+
     pub fn epoch_in_lease(&self, epoch: u64) -> bool {
         (self.lease_start_epoch..=self.lease_epoch).contains(&epoch)
     }
@@ -154,6 +205,10 @@ impl Screen {
         self.advance_claim_epoch();
         self.lease_start_epoch = self.lease_epoch;
         self.seen = None;
+        self.poster = None;
+        if let Some(dance) = self.dance.as_mut() {
+            dance.poster = None;
+        }
         let previous = std::mem::take(&mut self.lease);
         if let Some(id) = self.claim_id.take() {
             // Also reject reuse of the just-released ID with the new epoch in the response.
@@ -167,6 +222,7 @@ pub struct Inner {
     pub dir: PathBuf,
     pub tokens: Tokens,
     pub conf: Mutex<Settings>,
+    pub config_changed: tokio::sync::watch::Sender<u64>,
     pub prompts: prompt_store::Store,
     pub view: Mutex<View>,
     pub screen: Mutex<Screen>,
@@ -181,7 +237,10 @@ pub struct Inner {
     pub obs_gate: tokio::sync::Mutex<()>,
     pub music_lookups: Arc<tokio::sync::Semaphore>,
     pub library_gate: tokio::sync::Mutex<()>,
-    pub sdk_gate: tokio::sync::Mutex<()>,
+    pub tracks: Catalog<crate::library::Track>,
+    pub bgm: Catalog<crate::library::BgmTrack>,
+    pub dances: Catalog<crate::dance::Clip>,
+    pub sdk_gate: tokio::sync::OnceCell<bytes::Bytes>,
     pub seen: Mutex<VecDeque<String>>,
     pub stage_tx: tokio::sync::broadcast::Sender<Value>,
     pub media_version: Mutex<u64>,
@@ -210,8 +269,12 @@ impl Inner {
         let (stage_tx, _) = tokio::sync::broadcast::channel(128);
         Ok(Arc::new(Self {
             conf: Mutex::new(conf),
+            config_changed: tokio::sync::watch::channel(0).0,
             prompts,
             tokens: Tokens::load(&dir)?,
+            tracks: Catalog::new(dir.join("tracks.json")),
+            bgm: Catalog::new(dir.join("bgm.json")),
+            dances: Catalog::new(dir.join("dances.json")),
             dir,
             view: Mutex::new(view),
             screen: Mutex::new(Screen::default()),
@@ -229,7 +292,7 @@ impl Inner {
             obs_gate: tokio::sync::Mutex::new(()),
             music_lookups: Arc::new(tokio::sync::Semaphore::new(4)),
             library_gate: tokio::sync::Mutex::new(()),
-            sdk_gate: tokio::sync::Mutex::new(()),
+            sdk_gate: tokio::sync::OnceCell::new(),
             seen: Mutex::new(VecDeque::new()),
             stage_tx,
             media_version: Default::default(),
@@ -248,6 +311,15 @@ impl Inner {
     pub fn config(&self) -> Settings {
         lock(&self.conf).clone()
     }
+    pub fn set_config(&self, settings: Settings) {
+        *lock(&self.conf) = settings;
+        self.config_changed.send_modify(|v| *v += 1);
+    }
+    pub fn store_key(&self, name: &str, value: &str) -> Result<()> {
+        config::store_key(name, value)?;
+        self.config_changed.send_modify(|v| *v += 1);
+        Ok(())
+    }
     pub fn phase(&self, phase: &str, message: &str) {
         let mut v = lock(&self.view);
         v.phase = phase.into();
@@ -263,6 +335,7 @@ impl Inner {
             kind: kind.into(),
             text: msg.into(),
         });
+        v.events_seq += 1;
     }
     pub fn active(&self) -> anyhow::Result<Arc<Run>> {
         anyhow::ensure!(lock(&self.view).phase == "live", "请先建立数字人连线");

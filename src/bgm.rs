@@ -1,6 +1,5 @@
 use crate::{
     api::Problem,
-    config,
     library::{BgmTrack, bgm_list},
     media::{Media, Part},
     music::{self, Provider},
@@ -75,14 +74,14 @@ pub async fn import(State(app): State<App>, Json(q): Json<Lookup>) -> Result<Jso
     let original = items.len();
     for track in tracks {
         if !items.iter().any(|t| t.online == track.online) {
-            items.push(track);
+            std::sync::Arc::make_mut(&mut items).push(track);
             if items.len() > 500 {
                 return Err(anyhow::anyhow!("导入后超过背景音乐 500 首上限").into());
             }
         }
     }
     let mut media = Media::lock(&app);
-    config::write_json(&app.dir.join("bgm.json"), &items)?;
+    app.bgm.save(items.clone())?;
     {
         let mut s = lock(&app.screen);
         if !s.bgm_enabled && original < items.len() && s.requested_bgm.is_none() {

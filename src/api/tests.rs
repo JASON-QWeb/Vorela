@@ -2,6 +2,273 @@ use super::*;
 use crate::state::{Inner, StageSong};
 use std::time::Duration;
 
+#[tokio::test]
+async fn avatar_io_preserves_image_bytes_and_respects_directory_handoff() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let image = Bytes::from_static(include_bytes!("../../web/mark.png"));
+    let get = || avatar(State(app.clone()));
+    assert_eq!(get().await.unwrap().status(), StatusCode::NOT_FOUND);
+    std::fs::File::create(dir.path().join("avatar.image"))?.set_len(8 * 1024 * 1024 + 1)?;
+    assert!(get().await.is_err());
+    assert!(vidu::create_body(&app, &app.config()).await.is_err());
+    let _ = upload(State(app.clone()), image.clone()).await.unwrap();
+    let response = get().await.unwrap();
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), image.len()).await?,
+        image
+    );
+    let delete = || remove(State(app.clone()));
+    let _ = delete().await.unwrap();
+    let _ = delete().await.unwrap();
+    assert_eq!(get().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let _ = upload(State(app.clone()), image).await.unwrap();
+    let gate = app.gate.lock().await;
+    let queued = delete();
+    tokio::pin!(queued);
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    app.quit.cancel();
+    drop(gate);
+    assert!(queued.await.is_err());
+    assert!(dir.path().join("avatar.image").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_tracks_events_including_repeated_clears() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let state = || status(State(app.clone()));
+    assert_eq!(state().await["events_seq"], 0);
+    for i in 1..=125 {
+        app.event("log", i.to_string());
+    }
+    let v = state().await;
+    assert_eq!(v["events_seq"], 125);
+    assert_eq!(v["events"].as_array().unwrap().len(), 120);
+    for seq in [126, 127] {
+        let _ = events_clear(State(app.clone())).await.unwrap();
+        let v = state().await;
+        assert_eq!(v["events_seq"], seq);
+        assert_eq!(v["events"], json!([]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn remembering_an_obs_port_publishes_the_saved_settings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let mut changes = app.config_changed.subscribe();
+    let obs = Obs {
+        port: 4460,
+        password: String::new(),
+    };
+    obs.remember(&app).await?;
+    tokio::time::timeout(Duration::from_millis(250), changes.changed()).await??;
+    assert_eq!(app.config().obs_port, obs.port);
+    obs.remember(&app).await?;
+    assert!(!changes.has_changed()?);
+    Ok(())
+}
+
+fn frame_headers(claim: uuid::Uuid) -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-stage-claim-id", claim.to_string().parse().unwrap());
+    headers
+}
+
+async fn check_monitor_source(app: &App, source: &str, seq: u64) {
+    let state = status(State(app.clone())).await;
+    let response = monitor(State(app.clone())).await;
+    assert_eq!(state["monitor_source"], source);
+    assert_eq!(state["monitor_seq"], seq);
+    assert_eq!(response.headers()["x-monitor-source"], source);
+    if seq == 0 {
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(!response.headers().contains_key("x-monitor-seq"));
+    } else {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-monitor-seq"], seq.to_string());
+    }
+}
+
+#[tokio::test]
+async fn monitor_sequences_belong_to_accepted_unexpired_frames() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    lock(&app.view).live_id = "live".into();
+    let claim = uuid::Uuid::new_v4();
+    {
+        let mut sc = lock(&app.screen);
+        sc.lease = "stage".into();
+        sc.claim_id = Some(claim);
+        sc.seen = Some(tokio::time::Instant::now());
+        sc.rtc = Some(serde_json::from_value(
+            json!({"app_id":"1","channel_id":"c","user_id":"u","token":""}),
+        )?);
+    }
+    let state = || status(State(app.clone()));
+    let send = |owner: &str| {
+        frame(
+            State(app.clone()),
+            Path((owner.into(), "live".into())),
+            frame_headers(claim),
+            Bytes::from_static(&[255, 216, 255, 0]),
+        )
+    };
+    assert_eq!(state().await["monitor_seq"], 0);
+    assert!(send("wrong").await.is_err());
+    assert_eq!(state().await["monitor_seq"], 0);
+    for seq in [1, 2] {
+        let _ = send("stage").await.unwrap();
+        assert_eq!(state().await["monitor_seq"], seq);
+        let response = monitor(State(app.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-monitor-seq"], seq.to_string());
+    }
+    lock(&app.screen).poster.as_mut().unwrap().at -= Duration::from_millis(6500);
+    assert_eq!(state().await["monitor_seq"], 0);
+    assert_eq!(
+        monitor(State(app.clone())).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let _ = send("stage").await.unwrap();
+    assert_eq!(state().await["monitor_seq"], 3);
+    lock(&app.view).live_id = "next-session".into();
+    check_monitor_source(&app, &format!("rtc/{claim}/next-session"), 0).await;
+    lock(&app.screen).release_lease();
+    assert_eq!(state().await["monitor_seq"], 0);
+    assert!(state().await["monitor_source"].is_null());
+    assert_eq!(lock(&app.screen).monitor_seq, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dance_and_rtc_monitors_report_the_sequence_of_the_displayed_poster() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let clip = uuid::Uuid::new_v4();
+    config::write_json(
+        &app.dir.join("dances.json"),
+        &json!([{"id":clip,"ext":"mp4","title":"Clip","duration":30}]),
+    )?;
+    lock(&app.view).live_id = "live".into();
+    let claim = uuid::Uuid::new_v4();
+    {
+        let mut s = lock(&app.screen);
+        s.lease = "stage".into();
+        s.claim_id = Some(claim);
+        s.seen = Some(tokio::time::Instant::now());
+        s.rtc = Some(serde_json::from_value(
+            json!({"app_id":"1","channel_id":"c","user_id":"u","token":""}),
+        )?);
+    }
+    let send = |id: &str| {
+        frame(
+            State(app.clone()),
+            Path(("stage".into(), id.into())),
+            frame_headers(claim),
+            Bytes::from_static(&[255, 216, 255]),
+        )
+    };
+    let _ = send("live").await.unwrap();
+    check_monitor_source(&app, &format!("rtc/{claim}/live"), 1).await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    let server =
+        tokio::spawn(axum::serve(listener, routes().with_state(app.clone())).into_future());
+    app.http
+        .post(format!("http://{address}/api/dances/{clip}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    let id = lock(&app.screen).dance.as_ref().unwrap().id;
+    check_monitor_source(&app, &format!("dance/{claim}/{id}"), 0).await;
+    let _ = send(&id.to_string()).await.unwrap();
+    let _ = send("live").await.unwrap();
+    check_monitor_source(&app, &format!("dance/{claim}/{id}"), 2).await;
+    app.http
+        .post(format!("http://{address}/api/dances/stop/{id}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    check_monitor_source(&app, &format!("rtc/{claim}/live"), 3).await;
+    assert!(send(&id.to_string()).await.is_err());
+    assert_eq!(lock(&app.screen).monitor_seq, 3);
+    app.http
+        .post(format!("http://{address}/api/dances/{clip}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    let next_id = lock(&app.screen).dance.as_ref().unwrap().id;
+    assert_ne!(id, next_id);
+    check_monitor_source(&app, &format!("dance/{claim}/{next_id}"), 0).await;
+    let _ = send(&next_id.to_string()).await.unwrap();
+    check_monitor_source(&app, &format!("dance/{claim}/{next_id}"), 4).await;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reacquired_lease_rejects_late_frame_puts_from_the_same_client() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let client = "owning-stage-client";
+    lock(&app.view).live_id = "live".into();
+    lock(&app.screen).rtc = Some(serde_json::from_value(
+        json!({"app_id":"1","channel_id":"c","user_id":"u","token":""}),
+    )?);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let server =
+        tokio::spawn(axum::serve(listener, crate::server::router(app.clone(), port)).into_future());
+    let heartbeat = |id, epoch, status: &str| {
+        output::heartbeat(
+            &app,
+            serde_json::from_value(
+                json!({"client":client,"status":status,"claim":status=="standby","lease_epoch":epoch,"claim_id":id}),
+            )?,
+        )
+    };
+    let put = |claim: Option<uuid::Uuid>| {
+        let request = app
+            .http
+            .put(format!("http://127.0.0.1:{port}/api/frame/{client}/live"))
+            .bearer_auth(&app.tokens.stage)
+            .body(vec![255, 216, 255]);
+        match claim {
+            Some(id) => request.headers(frame_headers(id)),
+            None => request,
+        }
+        .send()
+    };
+    let old = uuid::Uuid::new_v4();
+    let new = uuid::Uuid::new_v4();
+    assert_eq!(heartbeat(old, 0, "standby")?["owner"], true);
+    put(Some(old)).await?.error_for_status()?;
+    check_monitor_source(&app, &format!("rtc/{old}/live"), 1).await;
+    heartbeat(old, 1, "released")?;
+    assert_eq!(heartbeat(new, 2, "standby")?["owner"], true);
+    check_monitor_source(&app, &format!("rtc/{new}/live"), 0).await;
+    for claim in [None, Some(old)] {
+        assert!(put(claim).await?.status().is_client_error());
+        assert!(lock(&app.screen).monitor("live").1.is_none());
+        assert_eq!(lock(&app.screen).monitor_seq, 1);
+    }
+    put(Some(new)).await?.error_for_status()?;
+    check_monitor_source(&app, &format!("rtc/{new}/live"), 2).await;
+    lock(&app.screen).seen = Some(tokio::time::Instant::now() - crate::dance::LEASE);
+    assert!(put(Some(new)).await?.status().is_client_error());
+    assert_eq!(lock(&app.screen).monitor_seq, 2);
+    let expired = status(State(app.clone())).await;
+    assert_eq!(expired["monitor_seq"], 0);
+    assert!(expired["monitor_source"].is_null());
+    server.abort();
+    Ok(())
+}
+
 async fn next_event(events: &mut axum::body::BodyDataStream) -> Value {
     let bytes = tokio::time::timeout(Duration::from_secs(2), events.next())
         .await

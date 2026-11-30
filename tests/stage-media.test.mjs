@@ -98,11 +98,12 @@ test("volume saved during prepare survives loading and playing the same song onl
 
 const source = await readFile(new URL("../web/stage.js", import.meta.url), "utf8");
 const danceSource = await readFile(new URL("../web/stage-dance.js", import.meta.url), "utf8");
+const frameSource = await readFile(new URL("../web/stage-frame.js", import.meta.url), "utf8");
 function grant(opts, epoch, snapshot = {}) {
   return { boot_id: "boot", media_version: 1, ...snapshot, owner: true, lease_epoch: epoch,
     lease_start_epoch: epoch, claim_id: JSON.parse(opts.body).claim_id };
 }
-async function stage(firstHeartbeat) {
+async function stage(firstHeartbeat, createElement = element) {
   const elements = new Map(), requests = [], timers = [], timeouts = [], listeners = {};
   let now = 0;
   function advanceTo(time) {
@@ -123,7 +124,7 @@ async function stage(firstHeartbeat) {
     Audio: class { constructor() { return check; } }, songPlayer, mediaClock, readStageEvents(token, signal, event) { streams.push({ signal, event }); }, crypto, URL, AbortController, t: s => s,
     AbortSignal: { timeout(ms) { const c = new AbortController(); timeouts.push({ ms, c }); return c.signal; } },
     location: { hash: "", pathname: "/stage", reload() {} }, sessionStorage: { getItem: () => "token", removeItem() {} },
-    document: { getElementById: node, createElement: element, body: element() },
+    document: { getElementById: node, createElement, body: element() },
     window: { addEventListener: (name, fn) => { listeners[name] = fn; }, TRTC: { isSupported: async () => ({ detail: {} }) } },
     performance: { now: () => now },
     setTimeout(fn, ms) { timers.push({ fn, ms, due: now + ms, active: true }); return timers.length; },
@@ -138,14 +139,124 @@ async function stage(firstHeartbeat) {
     },
   });
   // Run the production entry point against deterministic DOM, HTTP and timer boundaries.
-  const app = vm.runInContext(danceSource.replace("export function", "function") + "\n" +
-    source.replace(/^import .*;$/gm, "") + "\n;({ poll, client, handleStageEvent, acceptHeartbeat, leave, join })", context);
+  const app = vm.runInContext(frameSource.replace("export function", "function") + "\n" +
+    danceSource.replace("export function", "function") + "\n" +
+    source.replace(/^import .*;$/gm, "") + "\n;({ poll, client, handleStageEvent, acceptHeartbeat, leave, join, frame })", context);
   await turn();
   const boot = grant(requests[0].opts, 1);
   const send = (version, event, fields = {}) => app.handleStageEvent({ boot_id: boot.boot_id, lease_epoch: boot.lease_epoch, media_version: version, event, ...fields });
   return { app, send, node, requests, network, advanceTo, timers, timeouts, listeners, response, boot, streams, check, rtcSdk: context.window.TRTC };
 }
 const bgm = (id, revision, paused = false) => ({ enabled: true, track_id: id, revision, online: true, paused_for_dance: paused });
+
+test("Stage reuses one canvas and keeps one encoder or upload per page epoch", async () => {
+  const sizes = [], encoders = [], uploads = [];
+  let canvases = 0, contexts = 0;
+  const canvas = {
+    get width() { return this.w; }, set width(w) { this.w = w; sizes.push(["w", w]); },
+    get height() { return this.h; }, set height(h) { this.h = h; sizes.push(["h", h]); },
+    getContext(type) { assert.equal(type, "2d"); contexts++; return { drawImage() {} }; },
+    toBlob(done) { encoders.push(() => done(new Blob(["frame"]))); },
+  };
+  const { app, listeners, network, boot } = await stage(undefined, tag => {
+    if (tag !== "canvas") return element();
+    canvases++;
+    return canvas;
+  });
+  network.audio = (url, opts) => {
+    assert.equal(url, "/api/frame/" + app.client + "/live");
+    assert.equal(opts.method, "PUT");
+    const result = Promise.withResolvers();
+    uploads.push({ ...result, signal: opts.signal, claimId: opts.headers["x-stage-claim-id"] });
+    return result.promise;
+  };
+  const video = { videoWidth: 1280, videoHeight: 720 };
+  const frame = () => app.frame(video, "live");
+  const first = frame();
+  await frame();
+  assert.equal(encoders.length, 1);
+  encoders[0]();
+  await turn();
+  await frame();
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].claimId, boot.claim_id);
+  assert.equal(encoders.length, 1);
+  uploads[0].resolve();
+  await first;
+  const staleEncode = frame();
+  listeners.pagehide();
+  await frame();
+  assert.equal(encoders.length, 2);
+  listeners.pageshow();
+  await turn();
+  const restored = frame();
+  encoders[1]();
+  await staleEncode;
+  await frame();
+  assert.equal(encoders.length, 3);
+  assert.equal(uploads.length, 1);
+  encoders[2]();
+  await turn();
+  assert.equal(uploads.length, 2);
+  assert.ok(uploads[1].claimId && uploads[1].claimId !== boot.claim_id);
+  listeners.pagehide();
+  assert.equal(uploads[1].signal.aborted, true);
+  listeners.pageshow();
+  await turn();
+  video.videoHeight = 960;
+  const resized = frame();
+  uploads[1].resolve();
+  await restored;
+  await frame();
+  assert.equal(encoders.length, 4, "late completion cannot unlock the new epoch");
+  encoders[3]();
+  await turn();
+  uploads[2].reject(Error("upload failed"));
+  await assert.rejects(resized, /upload failed/);
+  const retry = frame();
+  encoders[4]();
+  await turn();
+  uploads[3].resolve();
+  await retry;
+  assert.equal(canvases, 1);
+  assert.equal(contexts, 1);
+  assert.deepEqual(sizes, [["w", 480], ["h", 270], ["h", 360]]);
+});
+
+test("an encoding or PUT deadline releases the capture slot and ignores late completions", async () => {
+  const encoders = [], uploads = [];
+  const canvas = { getContext: () => ({ drawImage() {} }), toBlob: done => encoders.push(done) };
+  const { app, advanceTo, network } = await stage(undefined, () => canvas);
+  network.audio = (url, opts) => {
+    assert.ok(url.startsWith("/api/frame/"));
+    const result = Promise.withResolvers();
+    uploads.push({ ...result, signal: opts.signal });
+    return result.promise;
+  };
+  const frame = () => app.frame({ videoWidth: 320, videoHeight: 180 }, "live");
+  const stalledEncoder = frame();
+  advanceTo(4500);
+  await stalledEncoder;
+  const stalledUpload = frame();
+  encoders[0](new Blob(["late"]));
+  await turn();
+  assert.equal(uploads.length, 0);
+  encoders[1](new Blob(["second"]));
+  await turn();
+  advanceTo(9000);
+  await stalledUpload;
+  assert.equal(uploads[0].signal.aborted, true);
+  const fresh = frame();
+  uploads[0].resolve();
+  await frame();
+  assert.equal(encoders.length, 3);
+  encoders[2](new Blob(["fresh"]));
+  await turn();
+  assert.equal(uploads.length, 2);
+  assert.equal(uploads[1].signal.aborted, false);
+  uploads[1].resolve();
+  await fresh;
+});
 
 test("a delayed heartbeat cannot roll back newer SSE; a snapshot can fill other players at the same version", async () => {
   const { app, send, node, network, boot, response } = await stage();

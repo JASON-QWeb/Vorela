@@ -8,6 +8,8 @@
 //! comments appear in the event log before going live and are handled like
 //! any other audience event once live.
 
+mod combos;
+use combos::Combos;
 mod live;
 pub mod page;
 pub mod params;
@@ -15,6 +17,8 @@ mod proto;
 #[cfg(test)]
 mod recorded;
 pub mod sign;
+#[cfg(test)]
+mod watch_tests;
 
 use crate::process_group::ProcessGroup;
 use crate::{
@@ -23,15 +27,15 @@ use crate::{
     state::{App, lock},
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio::time::Instant;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 /// A gift combo with no update for this long is treated as finished.
@@ -95,16 +99,17 @@ enum Outcome {
 pub async fn run(app: App) {
     let mut service: Option<(Target, ProcessGroup)> = None;
     let mut backoff = 0;
+    let mut combos = Combos::default();
     loop {
         let target = Target::of(&app);
         if service.as_ref().is_some_and(|(t, _)| {
             target
                 .as_ref()
                 .is_none_or(|new| t.port != new.port || t.program != new.program)
-        }) && let Err(error) = stop(&mut service).await
+        }) && let Err(error) = wait_with_combos(&app, &mut combos, stop(&mut service)).await
         {
             status(&app, format!("{error:#}"));
-            if pause(&app, target.as_ref(), Duration::from_secs(3)).await {
+            if pause(&app, &mut combos, target.as_ref(), Duration::from_secs(3)).await {
                 break;
             }
             continue;
@@ -112,21 +117,26 @@ pub async fn run(app: App) {
         let Some(target) = target else {
             status(&app, "");
             backoff = 0;
-            if pause(&app, None, Duration::from_secs(3600)).await {
+            if pause(&app, &mut combos, None, Duration::from_secs(3600)).await {
                 break;
             }
             continue;
         };
+        combos.room.clone_from(&target.room);
         let outcome = if target.program.is_empty() {
-            live::listen(&app, &target).await
+            live::listen(&app, &target, &mut combos).await
         } else {
+            let starting = start(&app, &target, &mut service);
             let started = tokio::select! {
                 biased;
-                _ = app.quit.cancelled() => break,
-                result = start(&app, &target, &mut service) => result,
+                change = target_change(&app, Some(&target)) => match change {
+                    Outcome::Quit => break,
+                    _ => { backoff = 0; continue; }
+                },
+                result = wait_with_combos(&app, &mut combos, starting) => result,
             };
             match started {
-                Ok(()) => listen(&app, &target).await,
+                Ok(()) => listen(&app, &target, &mut combos).await,
                 Err(e) => Outcome::Failed(e.to_string()),
             }
         };
@@ -156,28 +166,42 @@ pub async fn run(app: App) {
                 30
             }
         };
-        if pause(&app, Some(&target), Duration::from_secs(wait)).await {
+        if pause(&app, &mut combos, Some(&target), Duration::from_secs(wait)).await {
             break;
         }
     }
-    if let Err(error) = stop(&mut service).await {
+    if let Err(error) = wait_with_combos(&app, &mut combos, stop(&mut service)).await {
         app.event("抖音弹幕", format!("{error:#}"));
     }
 }
 
 /// Sleeps up to `limit`, ending early when the settings change. True means quit.
-async fn pause(app: &App, current: Option<&Target>, limit: Duration) -> bool {
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        tokio::select! {
-            _ = app.quit.cancelled() => return true,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => (),
+async fn pause(app: &App, combos: &mut Combos, current: Option<&Target>, limit: Duration) -> bool {
+    tokio::select! {
+        biased;
+        outcome = target_change(app, current) => matches!(outcome, Outcome::Quit),
+        _ = wait_with_combos(app, combos, tokio::time::sleep(limit)) => false,
+    }
+}
+
+async fn target_change(app: &App, current: Option<&Target>) -> Outcome {
+    let mut changes = app.config_changed.subscribe();
+    loop {
+        // Subscribe before comparing so an edit during setup or between waits is seen.
+        changes.borrow_and_update();
+        if app.quit.is_cancelled() {
+            return Outcome::Quit;
         }
         if Target::of(app).as_ref() != current {
-            return false;
+            return Outcome::Changed;
+        }
+        tokio::select! {
+            _ = app.quit.cancelled() => return Outcome::Quit,
+            _ = changes.changed() => (),
+            // Direct edits to the .env file do not publish an application event.
+            _ = tokio::time::sleep(Duration::from_secs(30)) => (),
         }
     }
-    false
 }
 
 async fn stop(service: &mut Option<(Target, ProcessGroup)>) -> Result<()> {
@@ -248,12 +272,15 @@ async fn start(app: &App, t: &Target, service: &mut Option<(Target, ProcessGroup
     bail!("douyinLive 20 秒内没有就绪，详见数据目录中的 douyin.log")
 }
 
-async fn listen(app: &App, t: &Target) -> Outcome {
+async fn listen(app: &App, t: &Target, combos: &mut Combos) -> Outcome {
     let url = format!("ws://127.0.0.1:{}/ws/{}", t.port, t.room);
     status(app, format!("正在连接直播间 {}", t.room));
+    let change = target_change(app, Some(t));
+    tokio::pin!(change);
+    let connect = tokio::time::timeout(Duration::from_secs(10), connect_async(&url));
     let handshake = tokio::select! {
-        _ = app.quit.cancelled() => return Outcome::Quit,
-        result = tokio::time::timeout(Duration::from_secs(10), connect_async(&url)) => result,
+        outcome = &mut change => return outcome,
+        result = wait_with_combos(app, combos, connect) => result,
     };
     let mut ws = match handshake {
         Ok(Ok((ws, _))) => ws,
@@ -264,20 +291,10 @@ async fn listen(app: &App, t: &Target) -> Outcome {
         app,
         format!("已连上 douyinLive，等待直播间 {} 的状态", t.room),
     );
-    let mut combos = Combos::default();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
     let outcome = loop {
         tokio::select! {
-            _ = app.quit.cancelled() => break Outcome::Quit,
-            _ = tick.tick() => {
-                for gift in combos.due(Instant::now()) {
-                    deliver_gift(app, gift);
-                }
-                if Target::of(app).as_ref() != Some(t) {
-                    break Outcome::Changed;
-                }
-            }
-            frame = ws.next() => match frame {
+            outcome = &mut change => break outcome,
+            frame = wait_with_combos(app, combos, ws.next()) => match frame {
                 None | Some(Ok(Message::Close(_))) => break Outcome::Lost("douyinLive 断开了连接".into()),
                 Some(Err(e)) => break Outcome::Lost(format!("douyinLive 连接出错：{e}")),
                 Some(Ok(Message::Text(s))) => {
@@ -289,7 +306,7 @@ async fn listen(app: &App, t: &Target) -> Outcome {
                             }
                             status(app, text);
                         }
-                        Some(e) => handle(app, &mut combos, e),
+                        Some(e) => handle(app, combos, e),
                         None => (),
                     }
                 }
@@ -298,14 +315,24 @@ async fn listen(app: &App, t: &Target) -> Outcome {
         }
     };
     // Thank for combos still open when the connection ends.
-    for gift in combos.drain() {
-        deliver_gift(app, gift);
+    combos.flush_open(app, Instant::now());
+    wait_with_combos(app, combos, close_socket(outcome, change, ws.close(None))).await
+}
+
+async fn close_socket(
+    outcome: Outcome,
+    change: impl Future<Output = Outcome>,
+    close: impl Future,
+) -> Outcome {
+    if matches!(outcome, Outcome::Changed | Outcome::Quit) {
+        let _ = close.now_or_never();
+        return outcome;
     }
     tokio::select! {
-        _ = app.quit.cancelled() => (),
-        _ = ws.close(None) => (),
+        biased;
+        update = change => update,
+        _ = tokio::time::timeout(Duration::from_secs(2), close) => outcome,
     }
-    outcome
 }
 
 fn deliver(app: &App, incoming: Incoming) {
@@ -313,17 +340,15 @@ fn deliver(app: &App, incoming: Incoming) {
     let _ = audience::receive(app, incoming, "douyin");
 }
 
-fn deliver_gift(app: &App, gift: Gift) {
-    deliver(app, gift.incoming());
-}
-
 /// Passes comments and joins on, and merges gift combos before thanking.
 fn handle(app: &App, combos: &mut Combos, event: Event) {
     match event {
         Event::Comment(incoming) => deliver(app, incoming),
         Event::Gift(gift) => {
-            if let Some(done) = combos.feed(gift, Instant::now()) {
-                deliver_gift(app, done);
+            let at = Instant::now();
+            combos.flush_due(app, at);
+            if let Some(done) = combos.feed(gift, at) {
+                combos.deliver(app, done, at);
             }
         }
         Event::Status { .. } => (),
@@ -339,12 +364,19 @@ enum Event {
 struct Gift {
     /// Messages with the same key belong to one combo.
     key: String,
+    grouped: bool,
     id: String,
+    /// Wire message ID, independent of the combo ID used for crediting.
+    msg_id: Option<String>,
+    /// Wire message IDs for all updates merged into this ungrouped gift.
+    wire_ids: combos::WireIds,
     end: bool,
     author: String,
     viewer: Option<String>,
     name: String,
     count: u32,
+    /// Count already emitted for this combo before the current batch opened.
+    credited: u32,
 }
 impl Gift {
     fn incoming(self) -> Incoming {
@@ -517,58 +549,51 @@ mod events {
             .unwrap_or(0)
             .clamp(1, u64::from(u32::MAX)) as u32;
         let author = author(f.nickname);
-        let (key, gift_id) = match f.group.filter(|g| !g.is_empty() && g != "0") {
+        let group = f.group.filter(|g| !g.is_empty() && g != "0");
+        let msg_id = f.msg_id.filter(|id| !id.is_empty() && id != "0");
+        let grouped = group.is_some();
+        let (key, gift_id) = match group {
             Some(group) => (format!("g{group}"), format!("gift-g{group}")),
-            None => (
-                format!("{}|{name}", f.viewer.as_deref().unwrap_or(&author)),
-                format!("gift-m{}", id(f.msg_id)),
-            ),
+            None => {
+                let sender = f.viewer.as_deref().unwrap_or(&author);
+                (
+                    format!("u{}:{sender}{name}", sender.len()),
+                    format!("gift-m{}", msg_id.clone().unwrap_or_else(fresh)),
+                )
+            }
         };
         Some(Event::Gift(Gift {
             key,
+            grouped,
             id: gift_id,
+            msg_id,
+            wire_ids: Default::default(),
             end: f.end,
             author,
             viewer: f.viewer,
             name: name.to_owned(),
             count,
+            credited: 0,
         }))
     }
 }
 
-/// Merges Douyin gift combos so each combo is thanked once.
-#[derive(Default)]
-struct Combos {
-    open: HashMap<String, (Gift, Instant)>,
+async fn wait_for_combo(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
-impl Combos {
-    /// Adds one gift message and returns the combo if this message ends it.
-    fn feed(&mut self, gift: Gift, at: Instant) -> Option<Gift> {
-        let end = gift.end;
-        let key = gift.key.clone();
-        match self.open.get_mut(&key) {
-            Some((open, last)) => {
-                open.count = open.count.max(gift.count);
-                *last = at;
-            }
-            None => {
-                self.open.insert(key.clone(), (gift, at));
-            }
+
+/// Keep combo deadlines running while a connection, retry or shutdown operation is pending.
+async fn wait_with_combos<F: Future>(app: &App, combos: &mut Combos, wait: F) -> F::Output {
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_combo(combos.next_due) => combos.flush_due(app, Instant::now()),
+            result = &mut wait => return result,
         }
-        if end {
-            return self.open.remove(&key).map(|(g, _)| g);
-        }
-        None
-    }
-    /// Combos that have been idle for COMBO_IDLE.
-    fn due(&mut self, at: Instant) -> Vec<Gift> {
-        self.open
-            .extract_if(|_, (_, last)| at.duration_since(*last) >= COMBO_IDLE)
-            .map(|(_, (g, _))| g)
-            .collect()
-    }
-    fn drain(&mut self) -> Vec<Gift> {
-        self.open.drain().map(|(_, (g, _))| g).collect()
     }
 }
 
@@ -647,19 +672,23 @@ mod tests {
     fn merges_gift_combos() {
         let gift = |count, end| Gift {
             key: "g1".into(),
+            grouped: true,
             id: "gift-g1".into(),
+            msg_id: None,
+            wire_ids: Default::default(),
             end,
             author: "老王".into(),
             viewer: None,
             name: "小心心".into(),
             count,
+            credited: 0,
         };
         let t0 = Instant::now();
         let mut combos = Combos::default();
         assert!(combos.feed(gift(1, false), t0).is_none());
         assert!(combos.feed(gift(4, false), t0).is_none());
         assert_eq!(combos.feed(gift(2, true), t0).unwrap().count, 4);
-        assert!(combos.open.is_empty());
+        assert!(combos.next_due.is_none());
 
         assert!(combos.feed(gift(7, false), t0).is_none());
         assert!(combos.due(t0 + Duration::from_secs(1)).is_empty());
