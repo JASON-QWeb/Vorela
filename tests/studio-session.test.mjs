@@ -80,13 +80,29 @@ async function checkCollector(el, state, config, tick) {
   assert.equal(chip.textContent, "抖音弹幕 · 未设直播间");
   assert.equal(chip.classList.contains("is-live"), false);
   settings.live_platform = "youtube";
-  settings.youtube_video = "video";
-  Object.assign(state, { boot_id: "restart", douyin_generation: 0,
+  settings.youtube_video = "dQw4w9WgXcQ";
+  Object.assign(state, { boot_id: "restart", douyin_generation: 0, youtube_generation: 0,
     collector_platform: "youtube", collector_room_configured: true });
   await tick();
   assert.equal(chip.textContent, "YouTube 弹幕 · 等待接入");
   assert.equal(chip.classList.contains("is-live"), false);
   Object.assign(state, { phase: "live", input: "YouTube 已连接" });
+  await tick();
+  assert.equal(chip.classList.contains("is-live"), true);
+  Object.assign(config, { boot_id: state.boot_id, douyin_generation: 0, youtube_generation: 0 });
+  for (const [video, label] of [
+    ["abcdefghijk", "等待接入"], ["", "未设视频"], ["dQw4w9WgXcQ", "等待接入"],
+  ]) {
+    settings.youtube_video = video;
+    config.youtube_generation++;
+    await loadConfig();
+    assert.equal(chip.textContent, "YouTube 弹幕 · " + label);
+    assert.equal(chip.classList.contains("is-live"), false);
+    await tick(); // A response sampled before the save can still arrive.
+    assert.equal(chip.textContent, "YouTube 弹幕 · " + label);
+    assert.equal(chip.classList.contains("is-live"), false);
+  }
+  state.youtube_generation = config.youtube_generation;
   await tick();
   assert.equal(chip.classList.contains("is-live"), true);
   state.input = "YouTube 弹幕重连中";
@@ -130,28 +146,34 @@ test("the desk uses the session deadline and rate, and reserves cloud billing fo
   Object.assign(state, { phase: "live", started: now - 120_000,
     limit_at: now + 120_000, remaining_ms: 120_000, elapsed_ms: 120_000,
     estimate_cny_per_minute: 2.25, douyin: "「主播」正在直播，弹幕已接入" });
+  const expectedDeadline = "自动结束时间 " + new Intl.DateTimeFormat("zh-CN", {
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  }).format(state.limit_at);
+  now += 3_600_000;
   await tick();
   assert.equal(el("limitClock").hidden, false);
   assert.equal(el("limitClock").classList.contains("is-warn"), false);
   assert.equal(el("limitTime").textContent, "剩余 02:00");
-  assert.match(el("limitClock").title, /自动结束时间 \d{2}:\d{2}:\d{2}/);
+  assert.equal(el("limitClock").title, expectedDeadline);
   assert.equal(el("estimateRow").hidden, false);
   assert.equal(el("estimatedSpend").textContent, "约 ¥4.50");
   assert.equal(el("bill").textContent, "—");
   assert.equal(el("deskAudienceState").classList.contains("is-live"), true);
 
-  now += 86_400_000;
+  now += 7_200_000;
   state.remaining_ms--;
   state.elapsed_ms++;
   await tick();
   assert.equal(el("limitWarning").textContent, "不足 2 分钟");
+  assert.equal(el("limitClock").title, expectedDeadline);
   assert.equal(el("limitClock").classList.contains("is-warn"), true);
-  now -= 2 * 86_400_000;
+  now -= 4 * 3_600_000;
   state.remaining_ms -= 999;
   state.elapsed_ms += 999;
   state.phase = "reconnecting";
   await tick();
   assert.equal(el("limitTime").textContent, "剩余 01:59");
+  assert.equal(el("limitClock").title, expectedDeadline);
   assert.equal(el("estimatedSpend").textContent, "约 ¥4.54");
   assert.equal(el("clock").textContent, "00:02:01");
   state.remaining_ms = 0;

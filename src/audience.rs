@@ -440,7 +440,8 @@ fn youtube_message(item: &Value) -> Option<Incoming> {
         text: text.into(),
     })
 }
-async fn listen(app: &App, video: &str, credential: &str) -> Result<()> {
+async fn listen(input: &YoutubeInput<'_>, video: &str, credential: &str) -> Result<()> {
+    let app = input.app;
     let info = fetch(
         app,
         "videos",
@@ -466,14 +467,14 @@ async fn listen(app: &App, video: &str, credential: &str) -> Result<()> {
         let page = match fetch(app, "liveChat/messages", &query, credential).await {
             Ok(v) => {
                 if cursor.is_empty() || fails > 0 {
-                    lock(&app.view).input = "YouTube 已连接".into();
+                    input.status("YouTube 已连接");
                 }
                 fails = 0;
                 v
             }
             Err(e) if fails < 3 => {
                 fails += 1;
-                lock(&app.view).input = "YouTube 弹幕重连中".into();
+                input.status("YouTube 弹幕重连中");
                 app.event("弹幕", format!("{e}，稍后重试"));
                 tokio::time::sleep(Duration::from_secs(5 * fails)).await;
                 continue;
@@ -504,22 +505,33 @@ async fn listen(app: &App, video: &str, credential: &str) -> Result<()> {
     Ok(())
 }
 
-struct YoutubeInput<'a>(&'a App);
+struct YoutubeInput<'a> {
+    app: &'a App,
+    generation: u64,
+}
+
+impl YoutubeInput<'_> {
+    fn status(&self, text: &str) {
+        let mut view = lock(&self.app.view);
+        if view.youtube_generation == self.generation {
+            text.clone_into(&mut view.input);
+        }
+    }
+}
 
 impl Drop for YoutubeInput<'_> {
     fn drop(&mut self) {
-        lock(&self.0.view).input.clear();
+        // JoinSet teardown can abort the collector while its HTTP request is pending.
+        self.status("");
     }
 }
 
 async fn track_youtube(
-    app: &App,
+    input: &YoutubeInput<'_>,
     stop: CancellationToken,
     listen: impl Future<Output = Result<()>>,
 ) {
-    // JoinSet teardown can abort the collector while its HTTP request is pending.
-    let _input = YoutubeInput(app);
-    lock(&app.view).input = "YouTube 弹幕连接中".into();
+    input.status("YouTube 弹幕连接中");
     tokio::select! {
         biased;
         _ = stop.cancelled() => (),
@@ -528,21 +540,25 @@ async fn track_youtube(
                 Ok(()) => "YouTube 聊天已结束".into(),
                 Err(e) => e.to_string(),
             };
-            lock(&app.view).input = msg.clone();
-            app.event("弹幕", msg);
+            input.status(&msg);
+            input.app.event("弹幕", msg);
             stop.cancelled().await;
         }
     }
 }
 
 pub async fn youtube(app: App, stop: CancellationToken) {
-    let c = app.config();
+    let (c, _, generation) = app.config_with_collector_generations();
     if c.live_platform != "youtube" || c.youtube_video.is_empty() {
         return;
     }
-    track_youtube(&app, stop, async {
+    let input = YoutubeInput {
+        app: &app,
+        generation,
+    };
+    track_youtube(&input, stop, async {
         let k = key("youtube")?.context("请配置 YouTube Data API 密钥")?;
-        listen(&app, &c.youtube_video, &k).await
+        listen(&input, &c.youtube_video, &k).await
     })
     .await;
 }
@@ -551,6 +567,30 @@ pub async fn youtube(app: App, stop: CancellationToken) {
 mod tests {
     use super::*;
     use crate::state::Inner;
+
+    #[test]
+    fn late_youtube_readiness_and_cleanup_cannot_overwrite_the_current_video() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Inner::new(dir.path().into())?;
+        let mut cfg = app.config();
+        cfg.live_platform = "youtube".into();
+        cfg.youtube_video = "dQw4w9WgXcQ".into();
+        app.set_config(cfg.clone());
+        let collector = || YoutubeInput {
+            app: &app,
+            generation: app.snapshot().youtube_generation,
+        };
+        let old = collector();
+        cfg.youtube_video = "abcdefghijk".into();
+        app.set_config(cfg);
+        old.status("YouTube 已连接");
+        assert!(app.snapshot().input.is_empty());
+        let current = collector();
+        current.status("YouTube 弹幕连接中");
+        drop(old);
+        assert_eq!(app.snapshot().input, "YouTube 弹幕连接中");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn youtube_readiness_clears_on_stop_and_task_abort() -> Result<()> {
@@ -563,8 +603,12 @@ mod tests {
                 let app = app.clone();
                 let token = stop.clone();
                 async move {
-                    track_youtube(&app, token, async {
-                        lock(&app.view).input = "YouTube 已连接".into();
+                    let input = YoutubeInput {
+                        app: &app,
+                        generation: app.snapshot().youtube_generation,
+                    };
+                    track_youtube(&input, token, async {
+                        input.status("YouTube 已连接");
                         entered.send(()).unwrap();
                         std::future::pending().await
                     })

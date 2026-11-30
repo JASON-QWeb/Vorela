@@ -245,6 +245,10 @@ async fn a_stop_after_dispatch_keeps_waiting_for_the_creation_response() -> Resu
 
 #[test]
 fn settlement_records_only_representable_cloud_values_and_keeps_real_zero() -> Result<()> {
+    #[derive(Deserialize)]
+    struct Report {
+        metrics: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>,
+    }
     let dir = tempfile::tempdir()?;
     let app = Inner::new(dir.path().into())?;
     let journal = dir.path().join("open-session.json");
@@ -253,6 +257,8 @@ fn settlement_records_only_representable_cloud_values_and_keeps_real_zero() -> R
         ("0", "0", Some(0), Some(0.0)),
         (r#""0.0""#, r#""0.000""#, Some(0), Some(0.0)),
         (r#""1.23e2""#, r#""0.125""#, Some(123), Some(0.125)),
+        ("0", "512.0000610351563", Some(0), None),
+        ("0", "512.0000610351562", Some(0), Some(512.0000610351562)),
         ("18446744073709551615", "1.25", Some(u64::MAX), Some(1.25)),
         (
             r#""9007199254740993.0""#,
@@ -279,9 +285,15 @@ fn settlement_records_only_representable_cloud_values_and_keeps_real_zero() -> R
         assert_eq!(metrics.billed_seconds, expected_seconds, "{wire}");
         assert_eq!(metrics.credits, expected_credits, "{wire}");
         let persisted = fs::read_to_string(&reports)?;
-        let report: Value = serde_json::from_str(persisted.lines().last().unwrap())?;
-        assert_eq!(report["metrics"]["billed_seconds"], json!(expected_seconds));
-        assert_eq!(report["metrics"]["credits"], json!(expected_credits));
+        let report: Report = serde_json::from_str(persisted.lines().last().unwrap())?;
+        assert_eq!(
+            report.metrics["billed_seconds"].get(),
+            serde_json::to_string(&expected_seconds)?
+        );
+        assert_eq!(
+            report.metrics["credits"].get(),
+            serde_json::to_string(&expected_credits)?
+        );
         assert!(!journal.exists());
     }
     Ok(())

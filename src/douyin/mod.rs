@@ -54,7 +54,7 @@ struct Target {
 impl Target {
     /// The room to follow; None unless Douyin is the chosen platform.
     fn of(app: &App) -> Option<Self> {
-        let (c, generation) = app.config_with_douyin_generation();
+        let (c, generation, _) = app.config_with_collector_generations();
         if c.live_platform != "douyin" {
             return None;
         }

@@ -62,7 +62,9 @@ impl LiveStatus {
         if !credits.is_finite() || credits < 0.0 {
             return None;
         }
-        // The persisted/displayed number must round-trip to the cloud's decimal amount.
-        (decimal(&text)? == decimal(&credits.to_string())?).then_some(credits.abs())
+        // Rust's Display and the JSON encoder can choose different shortest decimals.
+        let credits = credits.abs();
+        let serialized = serde_json::to_string(&credits).ok()?;
+        (decimal(&text)? == decimal(&serialized)?).then_some(credits)
     }
 }

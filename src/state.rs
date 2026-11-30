@@ -71,6 +71,7 @@ pub struct View {
     pub events_seq: u64,
     pub output: String,
     pub input: String,
+    pub youtube_generation: u64,
     /// Douyin comment collector state; empty when no room is set.
     pub douyin: String,
     pub douyin_generation: u64,
@@ -99,6 +100,11 @@ impl View {
     fn invalidate_douyin(&mut self) {
         self.douyin_generation += 1;
         self.douyin.clear();
+    }
+
+    fn invalidate_youtube(&mut self) {
+        self.youtube_generation += 1;
+        self.input.clear();
     }
 
     pub fn clear_events(&mut self) {
@@ -335,19 +341,25 @@ impl Inner {
     pub fn config(&self) -> Settings {
         lock(&self.conf).clone()
     }
-    pub fn config_with_douyin_generation(&self) -> (Settings, u64) {
+    pub fn config_with_collector_generations(&self) -> (Settings, u64, u64) {
         let cfg = lock(&self.conf);
-        (cfg.clone(), lock(&self.view).douyin_generation)
+        let view = lock(&self.view);
+        (cfg.clone(), view.douyin_generation, view.youtube_generation)
     }
     pub fn set_config(&self, settings: Settings) {
         {
             let mut cfg = lock(&self.conf);
-            if cfg.live_platform != settings.live_platform
+            let mut view = lock(&self.view);
+            let platform_changed = cfg.live_platform != settings.live_platform;
+            if platform_changed
                 || cfg.douyin_room != settings.douyin_room
                 || cfg.douyin_port != settings.douyin_port
                 || cfg.douyin_program != settings.douyin_program
             {
-                lock(&self.view).invalidate_douyin();
+                view.invalidate_douyin();
+            }
+            if platform_changed || cfg.youtube_video != settings.youtube_video {
+                view.invalidate_youtube();
             }
             *cfg = settings;
         }
@@ -355,8 +367,10 @@ impl Inner {
     }
     pub fn store_key(&self, name: &str, value: &str) -> Result<()> {
         config::store_key(name, value)?;
-        if name == "douyin" {
-            lock(&self.view).invalidate_douyin();
+        match name {
+            "douyin" => lock(&self.view).invalidate_douyin(),
+            "youtube" => lock(&self.view).invalidate_youtube(),
+            _ => {}
         }
         self.config_changed.send_modify(|v| *v += 1);
         Ok(())

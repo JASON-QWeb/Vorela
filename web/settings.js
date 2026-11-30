@@ -177,6 +177,11 @@ async function refreshKeys() {
   configuration.keys = d.keys;
   configuration.boot_id = d.boot_id;
   configuration.douyin_generation = d.douyin_generation;
+  configuration.youtube_generation = d.youtube_generation;
+  // Another desk may have changed the source while this desk was saving a key.
+  for (const name of ["live_platform", "douyin_room", "youtube_video"]) {
+    configuration.settings[name] = d.settings[name];
+  }
   syncKeys(d.keys);
   onUpdate();
 }

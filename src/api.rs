@@ -158,9 +158,9 @@ async fn settings(State(app): S) -> Api<Json<Value>> {
     for n in config::KEY_NAMES {
         keys.insert(n.into(), json!(secrets.get(n)?.is_some()));
     }
-    let (cfg, douyin_generation) = app.config_with_douyin_generation();
+    let (cfg, douyin_generation, youtube_generation) = app.config_with_collector_generations();
     Ok(Json(
-        json!({"settings":cfg,"boot_id":app.boot_id,"douyin_generation":douyin_generation,"keys":keys,"avatar":app.dir.join("avatar.image").is_file(),
+        json!({"settings":cfg,"boot_id":app.boot_id,"douyin_generation":douyin_generation,"youtube_generation":youtube_generation,"keys":keys,"avatar":app.dir.join("avatar.image").is_file(),
         "ffmpeg":audio::ffmpeg().is_some(),"unconfirmed":app.dir.join("open-session.json").is_file(),"data_dir":app.dir}),
     ))
 }

@@ -210,6 +210,7 @@ fn begin_run(app: &App, run: &Arc<Run>, cfg: &Settings, keep_events: bool) -> Re
         estimate_cny_per_minute: Some(cfg.estimate_cny_per_minute),
         douyin: std::mem::take(&mut view.douyin),
         douyin_generation: view.douyin_generation,
+        youtube_generation: view.youtube_generation,
         events: std::mem::take(&mut view.events),
         events_seq: view.events_seq,
         bgm_playing: view.bgm_playing,

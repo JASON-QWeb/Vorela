@@ -136,6 +136,36 @@ async fn status_tracks_events_including_repeated_clears() -> Result<()> {
 }
 
 #[tokio::test]
+async fn youtube_settings_and_status_version_the_selected_video_together() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let mut cfg = app.config();
+    cfg.live_platform = "youtube".into();
+    let mut previous = 0;
+    for video in ["dQw4w9WgXcQ", "abcdefghijk", "", "dQw4w9WgXcQ"] {
+        cfg.youtube_video = video.into();
+        let _ = update(State(app.clone()), Json(cfg.clone())).await.unwrap();
+        let saved = settings(State(app.clone())).await.unwrap();
+        let snapshot = status(State(app.clone())).await;
+        let generation = saved["youtube_generation"].as_u64().unwrap();
+        assert!(generation > previous);
+        assert_eq!(snapshot["youtube_generation"], generation);
+        assert_eq!(snapshot["collector_room_configured"], !video.is_empty());
+        assert_eq!(snapshot["input"], "");
+        previous = generation;
+        if !video.is_empty() {
+            lock(&app.view).input = "YouTube 已连接".into();
+        }
+    }
+    cfg.bgm_volume = 72;
+    let _ = update(State(app.clone()), Json(cfg)).await.unwrap();
+    let snapshot = status(State(app)).await;
+    assert_eq!(snapshot["youtube_generation"], previous);
+    assert_eq!(snapshot["input"], "YouTube 已连接");
+    Ok(())
+}
+
+#[tokio::test]
 async fn status_preserves_large_settled_seconds_for_the_desk() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = Inner::new(dir.path().into())?;
