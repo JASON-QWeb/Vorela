@@ -94,7 +94,7 @@ def page():
 
 def scripts():
     found = {}
-    for path in ("web/settings.js", "web/studio.js", "web/online-bgm.js", "web/studio-dance.js", "web/studio-monitor.js",
+    for path in ("web/settings.js", "web/studio.js", "web/studio-library.js", "web/online-bgm.js", "web/studio-dance.js", "web/studio-monitor.js",
                  "web/stage.js", "web/stage-dance.js", "web/stage-events.js", "web/stage-song.js", "web/stage-frame.js", "web/live-audio.js"):
         for n, line in enumerate(io.open(path, encoding="utf-8").read().splitlines(), 1):
             if line.strip().startswith("//"):

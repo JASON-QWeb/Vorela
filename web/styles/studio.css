@@ -339,6 +339,8 @@
   color: var(--muted);
 }
 
+.char-hint.is-limit { color: var(--warn-ink); }
+
 .composer-input-wrap {
   flex: 1 1 auto;
   display: flex;
@@ -595,6 +597,8 @@ audio {
   flex: 1 1 140px;
   min-width: 0;
 }
+
+.library-filter { flex: 1 0 100%; }
 
 .mixer-row {
   display: flex;

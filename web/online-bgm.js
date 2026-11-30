@@ -1,23 +1,5 @@
-import { action, api, el, notify, confirmAction, request } from "./settings.js";
+import { action, api, el, enterClicks, notify, confirmAction, request } from "./settings.js";
 import { t } from "./i18n.js";
-
-export async function loadBgm(timespan) {
-  const items = await api("/api/bgm"),
-    select = el("bgmTracks"),
-    old = select.value;
-  select.replaceChildren();
-  if (!items.length) select.add(new Option(t("暂无背景音乐"), ""));
-  for (const t of items) {
-    select.add(new Option(t.title + " · " + timespan(t.duration_ms), t.id));
-  }
-  if (items.some((t) => t.id === old)) select.value = old;
-  el("bgmCount").textContent = items.length ? t("共 {0} 首", items.length) : "";
-  el("toggleBgm").disabled = !items.length;
-  el("nextBgm").disabled = items.length < 2;
-  el("previewBgm").disabled = !items.length;
-  el("removeBgm").disabled = !items.length;
-  el("clearBgm").disabled = !items.length;
-}
 
 function setupMusicAccount(provider) {
   const uin = el("musicUin"), key = el("musicKey");
@@ -77,8 +59,9 @@ export function setupOnlineBgm(loadBgm, tick) {
   });
 
   action("removeBgm", async () => {
-    if (await confirmAction(t("移除背景音乐"), t("移除所选背景音乐在 Vorela 中的副本。"), t("移除"))) {
-      await request("/api/bgm/" + el("bgmTracks").value, { method: "DELETE" });
+    const id = el("bgmTracks").value;
+    if (id && await confirmAction(t("移除背景音乐"), t("移除所选背景音乐在 Vorela 中的副本。"), t("移除"))) {
+      await request("/api/bgm/" + encodeURIComponent(id), { method: "DELETE" });
       await loadBgm();
       await tick();
     }
@@ -94,6 +77,8 @@ export function setupOnlineBgm(loadBgm, tick) {
   });
 
   const provider = el("musicProvider"), term = el("musicTerm"), results = el("musicResults");
+  enterClicks(term, el("searchMusic"));
+  enterClicks(el("musicPlaylist"), el("importPlaylist"));
   setupMusicAccount(provider);
   let matches = [];
   const clear = () => {
@@ -126,11 +111,4 @@ export function setupOnlineBgm(loadBgm, tick) {
     await tick();
     notify(t("已添加 {0} 首背景音乐", result.added));
   });
-}
-
-export function paintOnlineBgm(state) {
-  const available = Boolean(el("bgmTracks").value);
-  el("toggleBgm").disabled = !available && !state.bgm_requested;
-  el("nextBgm").disabled = el("bgmTracks").options.length < 2 && !state.bgm_requested && !state.bgm_requests.length;
-  el("bgmQueue").textContent = state.bgm_requests.length ? t("待播 · {0}", state.bgm_requests.join(" → ")) : "";
 }

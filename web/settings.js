@@ -56,6 +56,14 @@ export function notify(text) {
     el("notice").hidden = true;
   }, 6500);
 }
+export function enterClicks(input, button, withCommandKey = false) {
+  input.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+    if (Boolean(event.ctrlKey || event.metaKey) !== withCommandKey || event.altKey || event.shiftKey) return;
+    event.preventDefault();
+    if (!event.repeat && !button.disabled) button.click();
+  });
+}
 export function action(id, handler) {
   el(id).addEventListener("click", async (event) => {
     event.preventDefault();
@@ -151,6 +159,7 @@ function syncKeys(keys) {
       }
     };
     row.className = "keyline";
+    enterClicks(input, button);
     row.append(input, button);
     if (keys[name]) {
       const clear = document.createElement("button");
@@ -509,6 +518,8 @@ function bindAvatarControls() {
 }
 
 function bindServiceControls() {
+  enterClicks(el("obsPass"), el("setupObs"));
+  enterClicks(el("streamKey"), el("saveStream"));
   action("startModel", async () => {
     notify(tr((await api("/api/model", {})).message));
     await voiceStatus();

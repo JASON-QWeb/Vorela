@@ -21,6 +21,9 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+const SPEECH_LIMIT: usize = 600;
+const ACTION_LIMIT: usize = 500;
+
 #[derive(Debug)]
 pub struct Problem(anyhow::Error);
 impl From<anyhow::Error> for Problem {
@@ -298,10 +301,10 @@ fn text(s: &str, max: usize) -> Result<String> {
 }
 async fn command(State(app): S, Json(c): Json<Act>) -> Api<Json<Value>> {
     match c.kind.as_str() {
-        "say" => speech::enqueue(&app, Job::Speak(text(&c.text, 600)?))?,
-        "reply" => speech::enqueue(&app, Job::Reply(text(&c.text, 600)?.into()))?,
+        "say" => speech::enqueue(&app, Job::Speak(text(&c.text, SPEECH_LIMIT)?))?,
+        "reply" => speech::enqueue(&app, Job::Reply(text(&c.text, SPEECH_LIMIT)?.into()))?,
         "action" => {
-            let s = text(&c.text, 500)?;
+            let s = text(&c.text, ACTION_LIMIT)?;
             let run = app.active()?;
             crate::choreo::hold(&app, &run);
             session::signal(&app, 9, wire::text_msg(&s))?;
@@ -336,7 +339,7 @@ struct Words {
     text: String,
 }
 async fn preview(State(app): S, Json(q): Json<Words>) -> Api<Response> {
-    let line = text(&q.text, 500)?;
+    let line = text(&q.text, SPEECH_LIMIT)?;
     let pcm = audio::synth(&app.http, &app.config(), &line).await?;
     Ok(asset("audio/wav", audio::wav(&pcm)))
 }
@@ -500,7 +503,7 @@ async fn model_start(State(app): S) -> Api<Json<Value>> {
     ))
 }
 async fn reply_preview(State(app): S, Json(q): Json<Words>) -> Api<Response> {
-    let line = text(&q.text, 500)?;
+    let line = text(&q.text, SPEECH_LIMIT)?;
     let pcm = speech::preview_reply(&app, line).await?;
     Ok(asset("audio/wav", audio::wav(&pcm)))
 }
@@ -599,7 +602,7 @@ async fn obs_open() -> Api<Json<Value>> {
     Ok(ok())
 }
 async fn soundcheck(State(app): S, Json(q): Json<Words>) -> Api<Json<Value>> {
-    let line = text(&q.text, 500)?;
+    let line = text(&q.text, SPEECH_LIMIT)?;
     crate::soundcheck::send(&app, &line).await?;
     Ok(ok())
 }
