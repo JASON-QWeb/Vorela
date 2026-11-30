@@ -23,6 +23,21 @@ pub struct Event {
     pub at: u64,
     pub kind: String,
     pub text: String,
+    #[serde(flatten)]
+    audience: Option<AudienceMessage>,
+}
+#[derive(Clone, Serialize)]
+struct AudienceMessage {
+    seq: u64,
+    author: String,
+    raw_text: String,
+    #[serde(flatten)]
+    gift: Option<GiftDetails>,
+}
+#[derive(Clone, Serialize)]
+struct GiftDetails {
+    gift_name: String,
+    gift_count: u32,
 }
 #[derive(Clone, Default, Serialize)]
 pub struct Metrics {
@@ -77,6 +92,18 @@ pub struct View {
     pub choreo: bool,
 }
 impl View {
+    fn push_event(&mut self, kind: String, text: String, audience: Option<AudienceMessage>) {
+        if self.events.len() >= 120 {
+            self.events.pop_front();
+        }
+        self.events.push_back(Event {
+            at: now(),
+            kind,
+            text,
+            audience,
+        });
+        self.events_seq += 1;
+    }
     pub fn clear_events(&mut self) {
         self.events.clear();
         self.events_seq += 1;
@@ -326,16 +353,27 @@ impl Inner {
         v.message = message.into();
     }
     pub fn event(&self, kind: impl Into<String>, msg: impl Into<String>) {
+        lock(&self.view).push_event(kind.into(), msg.into(), None);
+    }
+    pub fn audience_event(
+        &self,
+        kind: String,
+        author: &str,
+        raw_text: String,
+        gift: Option<(&str, u32)>,
+    ) {
+        let text = format!("{author} · {raw_text}");
         let mut v = lock(&self.view);
-        if v.events.len() >= 120 {
-            v.events.pop_front();
-        }
-        v.events.push_back(Event {
-            at: now(),
-            kind: kind.into(),
-            text: msg.into(),
-        });
-        v.events_seq += 1;
+        let audience = AudienceMessage {
+            seq: v.events_seq + 1,
+            author: author.to_owned(),
+            raw_text,
+            gift: gift.map(|(name, count)| GiftDetails {
+                gift_name: name.to_owned(),
+                gift_count: count,
+            }),
+        };
+        v.push_event(kind, text, Some(audience));
     }
     pub fn active(&self) -> anyhow::Result<Arc<Run>> {
         anyhow::ensure!(lock(&self.view).phase == "live", "请先建立数字人连线");

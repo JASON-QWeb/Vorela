@@ -1,3 +1,4 @@
+import { audienceFeed, LINE_LIMIT } from "./studio-audience.js";
 import { loadDances, paintDance } from "./studio-dance.js";
 import { monitorFrames } from "./studio-monitor.js";
 import { setupOnlineBgm, paintOnlineBgm, loadBgm as loadBgmList } from "./online-bgm.js";
@@ -23,6 +24,8 @@ import {
 } from "./settings.js";
 
 let mode = "say",
+  replyViewer,
+  draftRevision = 0,
   state,
   avatarUrl = "",
   frameUrl = "",
@@ -30,7 +33,7 @@ let mode = "say",
   statusRequest = null,
   visibleConfig = false;
 const monitor = monitorFrames(request, url => { frameUrl = url; showPoster(); });
-let eventsStamp, audienceRows;
+const paintEvents = audienceFeed(prefill);
 const names = {
   idle: "待机",
   starting: "连线中",
@@ -49,9 +52,20 @@ function setButtonLabel(button, text) {
   else button.textContent = text;
 }
 
-function updateCharCount() {
-  const counter = el("charCount");
-  if (counter) counter.textContent = el("line").value.length + " / 600";
+function updateDraft(event) {
+  draftRevision++;
+  const line = el("line"), characters = Array.from(line.value);
+  // HTML maxlength counts UTF-16 units. Enforce the code-point limit at the insertion, preserving its suffix.
+  if (!event?.isComposing && characters.length > LINE_LIMIT) {
+    const suffix = event ? Array.from(line.value.slice(line.selectionEnd)).length : 0;
+    const keep = Math.max(0, LINE_LIMIT - suffix);
+    const start = characters.slice(0, keep).join("").length;
+    const excess = characters.slice(keep, keep + characters.length - LINE_LIMIT).join("");
+    line.setRangeText("", start, start + excess.length, "end");
+    characters.length = LINE_LIMIT;
+  }
+  if (!event?.isComposing && !line.value.trim()) replyViewer = undefined;
+  el("charCount").textContent = characters.length + " / " + LINE_LIMIT;
 }
 
 function tab(id) {
@@ -132,46 +146,6 @@ async function refreshAvatar() {
   }
 }
 
-function paintEvents(v) {
-  const events = v.events;
-  const stamp = v.events_seq ?? JSON.stringify(events);
-  if (stamp === eventsStamp) return;
-  eventsStamp = stamp;
-  el("eventCount").textContent = events.length ? t("{0} 条", events.length) : "";
-  el("clearEvents").hidden = !events.length;
-  paintFeed(el("events"), events, t("暂无直播事件"));
-  const audience = events.filter((event) => /·(?:弹幕|礼物)$/.test(event.kind));
-  if (audienceRows?.length === audience.length && audience.every((row, i) => {
-    const previous = audienceRows[i];
-    return row.at === previous.at && row.kind === previous.kind && row.text === previous.text;
-  })) return;
-  audienceRows = audience;
-  paintFeed(el("audienceFeed"), audience, t("等待弹幕或礼物"));
-}
-
-function paintFeed(list, events, emptyLabel) {
-  list.replaceChildren();
-  if (!events.length) {
-    const empty = document.createElement("div");
-    empty.className = "empty-events";
-    empty.textContent = emptyLabel;
-    list.append(empty);
-    return;
-  }
-  for (const e of [...events].reverse()) {
-    const item = document.createElement("div"),
-      time = document.createElement("time"),
-      type = document.createElement("small"),
-      p = document.createElement("p");
-    time.textContent = new Date(e.at).toLocaleTimeString(lang === "en" ? "en-GB" : "zh-CN", { hour12: false });
-    type.textContent = tr(e.kind);
-    p.textContent = tr(e.text);
-    item.className = "event";
-    item.append(time, type, p);
-    list.append(item);
-  }
-}
-
 function paintMetrics(v) {
   const m = v.metrics;
   const latency = el("latency");
@@ -214,11 +188,8 @@ function bgmLabel(v) {
 }
 
 function paint(v) {
-  if (state && state.boot_id !== v.boot_id) {
-    eventsStamp = undefined;
-    audienceRows = undefined;
-    monitor.clear();
-  }
+  const restarted = state && state.boot_id !== v.boot_id;
+  if (restarted) monitor.clear();
   state = v;
   paintOnlineBgm(v);
   const live = v.phase === "live";
@@ -266,7 +237,7 @@ function paint(v) {
   paintMetrics(v);
   el("recovery").hidden = v.phase !== "unconfirmed";
   el("recordRow").hidden = !(v.phase === "ended" && configuration?.settings.recording);
-  paintEvents(v);
+  paintEvents(v, restarted);
 }
 
 async function tick(refresh = false) {
@@ -386,20 +357,35 @@ action("openStage", async () => {
   w.location.replace(await stageUrl());
 });
 
-el("modes").onclick = (e) => {
-  const b = e.target.closest("button");
-  if (!b) return;
-  mode = b.dataset.mode;
+function setMode(next) {
+  if (next !== mode) {
+    draftRevision++;
+    replyViewer = undefined;
+  }
+  mode = next;
   el("modes")
     .querySelectorAll("button")
-    .forEach((n) => n.setAttribute("aria-pressed", String(b === n)));
+    .forEach((n) => n.setAttribute("aria-pressed", String(n.dataset.mode === mode)));
   el("line").placeholder = t({ say: "输入要说的话", reply: "输入给角色的问题", action: "输入角色要执行的动作" }[mode]);
   el("send").textContent = t(mode === "action" ? "发送动作" : "加入播出");
   el("quickActions").hidden = mode !== "action";
   el("soundcheck").hidden = mode !== "say";
   el("audition").hidden = mode === "action";
   setButtonLabel(el("audition"), t(mode === "reply" ? "试听回复" : "本机试听"));
+}
+el("modes").onclick = (e) => {
+  const button = e.target.closest("button");
+  if (button) setMode(button.dataset.mode);
 };
+
+function prefill(next, text, viewer) {
+  setMode(next);
+  const line = el("line");
+  line.value = text;
+  replyViewer = viewer;
+  updateDraft();
+  line.focus();
+}
 
 const quickActions = el("quickActions").querySelectorAll("button");
 for (const button of quickActions) {
@@ -410,14 +396,19 @@ for (const button of quickActions) {
   });
 }
 
-el("line").addEventListener("input", updateCharCount);
+el("line").addEventListener("input", updateDraft);
+el("line").addEventListener("compositionstart", () => { draftRevision++; });
+el("line").addEventListener("compositionend", updateDraft);
 
 action("send", async () => {
   const text = el("line").value.trim();
   if (!text) throw Error(t("请输入播出内容"));
-  await api("/api/command", { kind: mode, text });
-  el("line").value = "";
-  updateCharCount();
+  const sentRevision = draftRevision;
+  await api("/api/command", { kind: mode, text, viewer: replyViewer });
+  if (sentRevision === draftRevision) {
+    el("line").value = "";
+    updateDraft();
+  }
   await tick();
 });
 
@@ -768,7 +759,7 @@ action("record", async () => {
   });
 });
 
-updateCharCount();
+updateDraft();
 el("start").disabled = true;
 if (!token) {
   notify(t("请从 Vorela 应用打开控制台"));

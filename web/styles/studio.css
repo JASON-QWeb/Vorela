@@ -737,6 +737,23 @@ audio {
   overflow-wrap: anywhere;
 }
 
+#audienceFeed .event {
+  grid-template-columns: auto 1fr auto;
+}
+
+.feed-actions {
+  grid-column: 3;
+  grid-row: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.feed-actions .btn-chip {
+  min-height: 24px;
+  padding: 2px 7px;
+}
+
 .sim-box {
   margin-top: 12px;
 }

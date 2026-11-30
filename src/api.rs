@@ -287,6 +287,7 @@ struct Act {
     kind: String,
     #[serde(default)]
     text: String,
+    viewer: Option<String>,
 }
 fn text(s: &str, max: usize) -> Result<String> {
     let v = s.trim();
@@ -299,7 +300,14 @@ fn text(s: &str, max: usize) -> Result<String> {
 async fn command(State(app): S, Json(c): Json<Act>) -> Api<Json<Value>> {
     match c.kind.as_str() {
         "say" => speech::enqueue(&app, Job::Speak(text(&c.text, 600)?))?,
-        "reply" => speech::enqueue(&app, Job::Reply(text(&c.text, 600)?.into()))?,
+        "reply" => speech::enqueue(
+            &app,
+            Job::Reply(audience::operator_reply(
+                text(&c.text, 600)?,
+                c.viewer.as_deref(),
+                app.config().is_english(),
+            )?),
+        )?,
         "action" => {
             let s = text(&c.text, 500)?;
             let run = app.active()?;

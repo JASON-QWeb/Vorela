@@ -57,6 +57,59 @@ async fn status_tracks_events_including_repeated_clears() -> Result<()> {
 }
 
 #[tokio::test]
+async fn manual_replies_queue_the_optional_viewer_and_count_unicode_code_points() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Inner::new(dir.path().into())?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let server =
+        tokio::spawn(axum::serve(listener, crate::server::router(app.clone(), port)).into_future());
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let send = |body: Value| {
+        client
+            .post(format!("http://127.0.0.1:{port}/api/command"))
+            .bearer_auth(&app.tokens.admin)
+            .json(&body)
+            .send()
+    };
+    let (run, _rx) = session::Run::new();
+    *lock(&app.run) = Some(run.clone());
+    app.phase("live", "ready");
+    let line = "😀".repeat(600);
+    let long_name = "🌸".repeat(80);
+    for (lang, name, expected) in [
+        ("zh", None, None),
+        ("zh", Some("   "), None),
+        ("zh", Some(" 小青 "), Some("小青")),
+        ("zh", Some("Alice"), None),
+        ("en", Some("Alice"), Some("Alice")),
+        ("en", Some(long_name.as_str()), Some(long_name.as_str())),
+    ] {
+        lock(&app.conf).live_language = lang.into();
+        let mut body = json!({"kind":"reply", "text":line});
+        if let Some(name) = name {
+            body["viewer"] = json!(name);
+        }
+        send(body).await?.error_for_status()?;
+        let Job::Reply(chat) = run.offers.pop(&app, false).unwrap().job else {
+            panic!("expected an operator reply");
+        };
+        assert_eq!(chat.text, line);
+        assert_eq!(chat.viewer.as_deref(), expected);
+        assert!(chat.viewer_id.is_none());
+    }
+    for invalid in [
+        json!({"kind":"reply","text":"hello","viewer":"🌸".repeat(81)}),
+        json!({"kind":"reply","text":"😀".repeat(601)}),
+    ] {
+        assert_eq!(send(invalid).await?.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(run.offers.pop(&app, false).is_none());
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn remembering_an_obs_port_publishes_the_saved_settings() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = Inner::new(dir.path().into())?;
