@@ -55,6 +55,7 @@ function updateCharCount() {
 }
 
 function tab(id) {
+  const enteringDesk = visibleConfig && id === "desk";
   visibleConfig = id === "config";
   document.querySelectorAll(".tab").forEach((n) => {
     const active = n.dataset.tab === id;
@@ -65,6 +66,7 @@ function tab(id) {
   el("config").hidden = !visibleConfig;
   el("desk").hidden = visibleConfig;
   if (visibleConfig && state) void monitor.sync(state, false);
+  if (enteringDesk && !document.hidden) void voiceStatus();
   if (visibleConfig && !document.hidden) {
     voiceStatus();
     obsApp();
@@ -281,7 +283,7 @@ async function tick(refresh = false) {
     if (document.hidden) monitor.cancel();
     void monitor.sync(v, !document.hidden && !visibleConfig);
     if (document.hidden) return;
-    if (servicesStarting() || (visibleConfig && (refresh || timer % 6 === 0))) void voiceStatus({ polling: true });
+    if (refresh || servicesStarting() || (visibleConfig && timer % 6 === 0)) void voiceStatus({ polling: !refresh });
     if (!document.hidden && !poll.signal.aborted && visibleConfig && (refresh || timer % 4 === 0)) void obsStream();
   } catch (e) {
     if (poll.signal.aborted) return;

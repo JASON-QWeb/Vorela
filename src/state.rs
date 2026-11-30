@@ -232,6 +232,7 @@ pub struct Inner {
     pub session_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub journal_writable: Mutex<bool>,
     pub http: reqwest::Client,
+    pub model_http: reqwest::Client,
     pub quit: CancellationToken,
     pub voice_service: LocalModel,
     pub chat_service: LocalModel,
@@ -288,6 +289,12 @@ impl Inner {
             http: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(8))
                 .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            // Health must reach the current loopback listener on a fresh connection.
+            model_http: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(0)
                 .build()?,
             quit: CancellationToken::new(),
             obs_gate: tokio::sync::Mutex::new(()),

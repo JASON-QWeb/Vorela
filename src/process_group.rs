@@ -1,4 +1,7 @@
 //! Ownership of a local service includes subprocesses spawned by its launcher.
+mod listener;
+pub use listener::LoopbackListener;
+
 use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus, time::Duration};
 use tokio::{
     process::{Child, Command},

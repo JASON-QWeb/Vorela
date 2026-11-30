@@ -49,8 +49,11 @@ fn progress(service: &LocalModel) -> Result<PathBuf> {
 // The child owns the listening socket from its first instruction. Re-execute just
 // the HTTP fixture so Stop can exercise real process ownership without a model.
 fn health_process(service: &LocalModel) -> Result<ProcessGroup> {
+    spawn_health(service, Command::new(std::env::current_exe()?))
+}
+
+fn spawn_health(service: &LocalModel, mut cmd: Command) -> Result<ProcessGroup> {
     let listener = StdListener::bind(("127.0.0.1", service.port))?;
-    let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["--exact", ROUTE_TEST])
         .env("VORELA_TEST_MODEL_LISTENER", "1")
         .stdout(Stdio::null())
@@ -70,7 +73,13 @@ async fn serve_test_model() -> Result<()> {
         )
         .route(
             "/v1/models",
-            get(|| async { Json(json!({"data":[],"language":"en"})) }),
+            get(|| async {
+                if let Some(dir) = std::env::var_os("VORELA_TEST_HEALTH_GATE").map(PathBuf::from) {
+                    fs::write(dir.join("probing"), []).unwrap();
+                    wait_for_file(&dir.join("respond")).await.unwrap();
+                }
+                Json(json!({"data":[],"language":"en"}))
+            }),
         );
     Ok(axum::serve(TcpListener::from_std(listener)?, api).await?)
 }
@@ -297,13 +306,22 @@ async fn a_managed_health_response_cannot_be_reported_as_external_after_stop() -
     let dir = tempfile::tempdir()?;
     let app = isolated_app(dir.path())?;
     let api = TestApi::start(&app).await?;
-    *app.chat_service.process.lock().await =
-        Some(ProcessGroup::spawn(Command::new("/bin/sleep").arg("60"))?);
-    let (resume, status) = paused_status(&app, &api).await?;
+    // The launcher exits; its descendant actually owns and serves the listening socket.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", r#"exec 3<&0; "$@" <&3 3<&- &"#, "health-launcher"])
+        .arg(std::env::current_exe()?)
+        .env("VORELA_TEST_HEALTH_GATE", dir.path());
+    *app.chat_service.process.lock().await = Some(spawn_health(&app.chat_service, cmd)?);
+    let get = api
+        .request(Method::GET, "/api/model")
+        .bearer_auth(&app.tokens.admin);
+    let status =
+        tokio::spawn(async move { get.send().await?.error_for_status()?.json::<Value>().await });
+    wait_for_file(&dir.path().join("probing")).await?;
     let stop = ModelService::Chat.stop_user(&app);
     tokio::pin!(stop);
     assert!(futures_util::poll!(&mut stop).is_pending());
-    resume.send(()).unwrap();
+    fs::write(dir.path().join("respond"), [])?;
     let (status, stopped) = tokio::join!(status, stop);
     let old = status??;
     assert_eq!(
@@ -315,6 +333,72 @@ async fn a_managed_health_response_cannot_be_reported_as_external_after_stop() -
     assert_eq!(next["ready"], false);
     assert_eq!(next["managed"], false);
     Ok(())
+}
+
+#[tokio::test]
+async fn an_external_listener_stays_unmanaged_while_a_launcher_is_alive() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = isolated_app(dir.path())?;
+    lock(&app.conf).live_language = "en".into();
+    for (service, local) in [
+        (ModelService::Chat, &app.chat_service),
+        (ModelService::Voice, &app.voice_service),
+    ] {
+        // The launcher already owns another listening fd, but has not bound its service port.
+        let elsewhere = StdListener::bind(("127.0.0.1", 0))?;
+        let mut launcher = Command::new("/bin/sleep");
+        launcher.arg("60").stdin(OwnedFd::from(elsewhere));
+        *local.process.lock().await = Some(ProcessGroup::spawn(&mut launcher)?);
+        let mut external = health_process(local)?;
+        let state = service.status(&app).await;
+        assert_eq!(state["ready"], true);
+        assert_eq!(state["managed"], false);
+        assert_eq!(state["starting"], false);
+        if matches!(service, ModelService::Voice) {
+            lock(&app.conf).live_language = "zh".into();
+            assert!(service.launch(&app).await.is_err());
+            assert!(local.process.lock().await.is_some());
+        }
+        assert_eq!(
+            service.stop_user(&app).await.unwrap_err().to_string(),
+            EXTERNAL
+        );
+        assert!(external.status()?.is_none());
+        external.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_launcher_binding_mid_probe_does_not_inherit_external_readiness() -> Result<()> {
+    const TEST: &str = "api::tests::model_services::the_launcher_binding_mid_probe_does_not_inherit_external_readiness";
+    const PORT: &str = "VORELA_TEST_BIND_MODEL_PORT";
+    if let Ok(port) = std::env::var(PORT) {
+        wait_for_file(Path::new("bind")).await?;
+        let listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>()?)).await?;
+        fs::write("bound", [])?;
+        // A real owned endpoint is now listening, but its models route is still unavailable.
+        return Ok(axum::serve(listener, Router::new()).await?);
+    }
+    let dir = tempfile::tempdir()?;
+    let app = isolated_app(dir.path())?;
+    let api = TestApi::start(&app).await?;
+    let mut launcher = Command::new(std::env::current_exe()?);
+    launcher
+        .args(["--exact", TEST])
+        .env(PORT, app.chat_service.port.to_string())
+        .current_dir(dir.path())
+        .stdout(Stdio::null());
+    *app.chat_service.process.lock().await = Some(ProcessGroup::spawn(&mut launcher)?);
+    let (resume, status) = paused_status(&app, &api).await?;
+    fs::write(dir.path().join("bind"), [])?;
+    wait_for_file(&dir.path().join("bound")).await?;
+    resume.send(()).unwrap();
+    let state = status.await??;
+    assert_eq!(state["ready"], false);
+    assert_eq!(state["starting"], true);
+    assert_eq!(state["managed"], true);
+    ModelService::Chat.stop(&app).await
 }
 
 #[tokio::test]

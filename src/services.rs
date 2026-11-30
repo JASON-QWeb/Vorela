@@ -1,7 +1,7 @@
 use crate::{
     audio::{checked, limited},
     config,
-    process_group::ProcessGroup,
+    process_group::{LoopbackListener, ProcessGroup},
     state::App,
 };
 use anyhow::{Context, Result, ensure};
@@ -81,6 +81,22 @@ pub struct LocalModel {
     pub process: Arc<Mutex<Option<ProcessGroup>>>,
 }
 
+const EXTERNAL_SERVICE: &str = "该服务不是由当前 Vorela 启动，请手动关闭对应进程";
+
+#[derive(PartialEq, Eq)]
+enum Health {
+    ConnectionRefused,
+    Unready,
+    Ready,
+}
+
+struct Observation {
+    ready: bool,
+    language: Option<String>,
+    managed: bool,
+    exited: Option<ExitStatus>,
+}
+
 impl ModelService {
     fn name(self) -> &'static str {
         match self {
@@ -110,23 +126,24 @@ impl ModelService {
     fn log(self, app: &App) -> PathBuf {
         app.dir.join(format!("{}.log", self.name()))
     }
-    async fn probe(self, app: &App, path: &str) -> Option<Value> {
+    async fn probe(self, app: &App, path: &str) -> Result<Option<Value>, reqwest::Error> {
         let port = self.instance(app).port;
         let r = app
-            .http
+            .model_http
             .get(format!("http://127.0.0.1:{port}{path}"))
             .timeout(Duration::from_secs(2))
             .send()
-            .await
-            .ok()?;
+            .await?;
         if !r.status().is_success() {
-            return None;
+            return Ok(None);
         }
-        let b = limited(r, 2_000_000).await.ok()?;
-        serde_json::from_slice(&b).ok()
+        Ok(limited(r, 2_000_000)
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok()))
     }
     async fn voice_loaded_language(app: &App) -> Option<String> {
-        let v = Self::Voice.probe(app, "/v1/models").await?;
+        let v = Self::Voice.probe(app, "/v1/models").await.ok()??;
         if let Some(lang) = v["language"].as_str() {
             return Some(lang.to_owned());
         }
@@ -143,19 +160,37 @@ impl ModelService {
         }
         Some("both".into())
     }
-    async fn ready(self, app: &App) -> bool {
+    async fn health(self, app: &App) -> Health {
         let path = match self {
             Self::Voice => "/openapi.json",
             Self::Chat => "/v1/models",
         };
-        let Some(v) = self.probe(app, path).await else {
-            return false;
+        let v = match self.probe(app, path).await {
+            Ok(Some(v)) => v,
+            Err(error) if error.is_connect() => {
+                let refused = anyhow::Error::new(error).chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+                });
+                return if refused {
+                    Health::ConnectionRefused
+                } else {
+                    Health::Unready
+                };
+            }
+            _ => return Health::Unready,
         };
-        match self {
+        let ready = match self {
             Self::Voice => {
                 v["info"]["title"] == "Vorela Voice" && v["paths"].get("/v1/audio/speech").is_some()
             }
             Self::Chat => v["data"].is_array(),
+        };
+        if ready {
+            Health::Ready
+        } else {
+            Health::Unready
         }
     }
     async fn stop_process(slot: &mut Option<ProcessGroup>) -> Result<()> {
@@ -209,7 +244,7 @@ impl ModelService {
             result = timeout(Duration::from_secs(2), TcpStream::connect(addr)) => result?,
         };
         match connection {
-            Ok(_) => anyhow::bail!("该服务不是由当前 Vorela 启动，请手动关闭对应进程"),
+            Ok(_) => anyhow::bail!(EXTERNAL_SERVICE),
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -217,26 +252,29 @@ impl ModelService {
     pub async fn launch(self, app: &App) -> Result<&'static str> {
         let local = self.instance(app);
         let mut process = local.process.lock().await;
-        let (ready, loaded, exited) = tokio::select! {
+        let observed = tokio::select! {
             biased;
             _ = app.quit.cancelled() => anyhow::bail!("Vorela 正在退出"),
             result = self.observe(app, process.as_ref()) => result?,
         };
-        if exited.is_some() {
+        if observed.exited.is_some() {
             Self::stop_process(&mut process).await?;
             Self::clear_progress(&local.dir)?;
         }
         let desired_lang = app.config().live_language;
-        if ready {
-            if matches!(self, Self::Chat) || loaded.as_deref() == Some(desired_lang.as_str()) {
+        if observed.ready {
+            if matches!(self, Self::Chat)
+                || observed.language.as_deref() == Some(desired_lang.as_str())
+            {
                 return Ok("本机服务已就绪");
             }
             ensure!(
-                process.is_some(),
+                observed.managed,
                 "本机语音端口 19849 正运行另一语言实例，请先结束旧进程后再启动"
             );
             Self::stop_process(&mut process).await?;
         } else if process.is_some() {
+            ensure!(observed.managed, EXTERNAL_SERVICE);
             return Ok("本机服务正在启动");
         }
         self.ensure_port_free(app).await?;
@@ -280,56 +318,73 @@ impl ModelService {
         *process = Some(c);
         Ok("正在启动本机模型，首次使用会下载依赖与权重")
     }
-    async fn observe(
-        self,
-        app: &App,
-        group: Option<&ProcessGroup>,
-    ) -> io::Result<(bool, Option<String>, Option<ExitStatus>)> {
-        let finished = || {
-            group
-                .map(ProcessGroup::finished_status)
-                .transpose()
-                .map(Option::flatten)
-        };
-        let mut exited = finished()?;
-        loop {
-            let ready = self.ready(app).await;
+    async fn observe(self, app: &App, group: Option<&ProcessGroup>) -> io::Result<Observation> {
+        let port = self.instance(app).port;
+        let mut exited = group
+            .map(ProcessGroup::finished_status)
+            .transpose()?
+            .flatten();
+        let mut listener = LoopbackListener::Vacant;
+        for _ in 0..3 {
+            let health = self.health(app).await;
+            let ready = health == Health::Ready;
             let language = if ready && matches!(self, Self::Voice) {
                 Self::voice_loaded_language(app).await
             } else {
                 None
             };
-            if exited.is_none()
-                && let Some(status) = finished()?
-            {
-                // The old service could have supplied either HTTP response before exiting.
-                exited = Some(status);
-                continue;
+            let mut managed = false;
+            if let Some(group) = group.filter(|_| exited.is_none()) {
+                if let Some(status) = group.finished_status()? {
+                    exited = Some(status);
+                    continue;
+                }
+                // Downloads and setup usually have no listener. A refused connection
+                // identifies that case without running a process inspection each tick.
+                let current = if health == Health::ConnectionRefused {
+                    LoopbackListener::Vacant
+                } else {
+                    group.loopback_listener(port).await?
+                };
+                if current != listener {
+                    // Repeat the direct health probe between matching listener snapshots.
+                    listener = current;
+                    continue;
+                }
+                managed = health == Health::ConnectionRefused
+                    || matches!(listener, LoopbackListener::Owned(_));
             }
-            return Ok((ready, language, exited));
+            return Ok(Observation {
+                ready,
+                language,
+                managed,
+                exited,
+            });
         }
+        Err(ErrorKind::WouldBlock.into())
     }
     pub async fn status(self, app: &App) -> Value {
         let local = self.instance(app);
         let slot = local.process.lock().await;
-        let (ready, loaded, exited) = match self.observe(app, slot.as_ref()).await {
+        let observed = match self.observe(app, slot.as_ref()).await {
             Ok(observation) => observation,
             Err(error) => {
                 return json!({"message":format!("无法查询本机模型进程状态：{error}"), "ready":false, "starting":false, "managed":false});
             }
         };
-        let managed = slot.is_some() && exited.is_none();
-        if ready {
+        let managed = observed.managed;
+        if observed.ready {
             if matches!(self, Self::Voice) {
                 let desired = app.config().live_language;
-                let message = match loaded.as_deref() {
+                let loaded = observed.language.as_deref();
+                let message = match loaded {
                     Some(l) if l == desired && l == "en" => "已就绪（英文 · Willow）",
                     Some(l) if l == desired => "已就绪（中文 · 灵小柔）",
                     Some("en") => "当前为英文语音，与所选中文环境不一致，请重启本机 MLX",
                     Some("zh") => "当前为中文语音，与所选英文环境不一致，请重启本机 MLX",
                     _ => "当前为旧版双语实例，请重启本机 MLX 切换为单语模式",
                 };
-                return json!({"message":message, "ready":loaded.as_deref() == Some(desired.as_str()), "starting":false, "managed":managed});
+                return json!({"message":message, "ready":loaded == Some(desired.as_str()), "starting":false, "managed":managed});
             }
             return json!({"message":"已就绪","ready":true,"starting":false,"managed":managed});
         }
@@ -337,15 +392,14 @@ impl ModelService {
             let progress = startup_progress(&local.dir, &self.log(app));
             json!({"message":"启动中","progress":progress,"ready":false,"starting":true,"managed":true})
         } else {
-            let message = exited.map_or_else(
-                || "未启动".into(),
-                |status| {
-                    format!(
-                        "进程已退出（{status}）。详见数据目录中的 {}.log",
-                        self.name()
-                    )
-                },
-            );
+            let message = match observed.exited {
+                Some(status) => format!(
+                    "进程已退出（{status}）。详见数据目录中的 {}.log",
+                    self.name()
+                ),
+                None if slot.is_some() => EXTERNAL_SERVICE.into(),
+                _ => "未启动".into(),
+            };
             json!({"message":message,"ready":false,"starting":false,"managed":false})
         }
     }
