@@ -1,3 +1,6 @@
+mod voice_download;
+pub use voice_download::VoiceDownload;
+
 use crate::{
     audio::{checked, limited},
     config,
@@ -249,7 +252,7 @@ impl ModelService {
             Err(e) => Err(e.into()),
         }
     }
-    pub async fn launch(self, app: &App) -> Result<&'static str> {
+    pub async fn launch(self, app: &App, download: VoiceDownload) -> Result<&'static str> {
         let local = self.instance(app);
         let mut process = local.process.lock().await;
         let observed = tokio::select! {
@@ -311,6 +314,7 @@ impl ModelService {
         .stderr(log)
         .kill_on_drop(true);
         if matches!(self, Self::Voice) {
+            download.configure(&mut cmd);
             cmd.env("VORELA_VOICE_LANG", &desired_lang);
         }
         ensure!(!app.quit.is_cancelled(), "Vorela 正在退出");
@@ -393,6 +397,12 @@ impl ModelService {
             json!({"message":"启动中","progress":progress,"ready":false,"starting":true,"managed":true})
         } else {
             let message = match observed.exited {
+                Some(_)
+                    if matches!(self, Self::Voice)
+                        && let Some(error) = download_failure(&local.dir) =>
+                {
+                    error.into()
+                }
                 Some(status) => format!(
                     "进程已退出（{status}）。详见数据目录中的 {}.log",
                     self.name()
@@ -405,11 +415,28 @@ impl ModelService {
     }
 }
 
+fn download_failure(dir: &Path) -> Option<&'static str> {
+    let p: Value = serde_json::from_slice(&fs::read(dir.join("progress.json")).ok()?).ok()?;
+    if p["stage"] != "download_error" {
+        return None;
+    }
+    Some(match p["reason"].as_str()? {
+        "space" => "模型下载失败：磁盘空间不足",
+        "permission" => "模型下载失败：无法写入模型目录",
+        "limited" => "模型下载失败：下载源限流，请稍后再试",
+        "network" => "模型下载失败：连接中断或下载源不可用",
+        _ => "模型下载失败，详见数据目录中的 voice.log",
+    })
+}
+
 /// The startup step that start-model.sh and model_fetch.py last recorded in `dir`.
 fn startup_progress(dir: &Path, log: &Path) -> Option<Value> {
     let b = fs::read(dir.join("progress.json")).ok()?;
     let p = serde_json::from_slice::<Value>(&b).ok()?;
     let stage = p["stage"].as_str()?;
+    if stage == "retry" || (stage == "download" && p["source"].is_string()) {
+        return Some(p);
+    }
     let (done, total) = match stage {
         "env" | "load" => (0, 0),
         "packages" => fs::read(log)

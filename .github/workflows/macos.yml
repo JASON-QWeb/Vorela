@@ -1,0 +1,66 @@
+name: macOS build and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Prepare test dependencies
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt
+          command -v ffmpeg || brew install ffmpeg
+          python3 -m venv "$RUNNER_TEMP/download-tests"
+          "$RUNNER_TEMP/download-tests/bin/pip" install 'huggingface_hub>=1,<2' tqdm
+      - name: Test
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked
+          node --test tests/*.test.mjs
+          "$RUNNER_TEMP/download-tests/bin/python" tests/test_model_download.py
+          python3 scripts/check-i18n.py
+      - name: Build installable disk image
+        run: |
+          ./scripts/build-dmg.sh
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test -f "dist/Vorela-${GITHUB_REF_NAME#v}-macOS-arm64.dmg"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS-arm64
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macOS-arm64
+      - name: Publish verified DMG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" *.dmg --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Vorela $GITHUB_REF_NAME" --generate-notes \
+            --notes '适用于 Apple Silicon 和 macOS 14 及以上版本。打开 DMG，将 Vorela 拖入 Applications。此构建使用临时签名，未经 Apple 公证；如首次打开受阻，可在「系统设置 → 隐私与安全性」中确认打开。音频处理需要 FFmpeg，本机模型需要 uv。'

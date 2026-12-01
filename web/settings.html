@@ -281,6 +281,11 @@
                 </div>
                 <div>
                   <div class="service-buttons">
+                    <select id="voiceSource" class="voice-source" aria-label="语音模型下载源">
+                      <option value="auto">下载源：自动</option>
+                      <option value="official">下载源：官方</option>
+                      <option value="mirror">下载源：国内镜像</option>
+                    </select>
                     <button type="button" id="startVoice" class="btn-chip">启动本机 MLX</button>
                     <button type="button" id="stopVoice" class="btn-chip" disabled>停止本机 MLX</button>
                   </div>

@@ -1,9 +1,16 @@
 """Model downloads that report progress to the Vorela console."""
 
+import errno
 import json
+import math
 import os
 import sys
 import threading
+import time
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+import httpx
 
 from huggingface_hub import snapshot_download
 from tqdm import tqdm
@@ -23,7 +30,7 @@ def report(stage, **fields):
         pass
 
 
-def fetch(repo, **options):
+def fetch(repo, *, source=None, **options):
     """snapshot_download that reports received bytes while it runs."""
     bars, counters = [], []
 
@@ -58,7 +65,7 @@ def fetch(repo, **options):
             steady = steady + 1 if total == seen else 0
             seen = total
             report(
-                "download", model=repo, done=done, total=total if steady >= 6 else 0,
+                "download", model=repo, source=source, done=done, total=total if steady >= 6 else 0,
                 files=files, files_total=files_total,
             )
             if finished.wait(0.5):
@@ -71,6 +78,72 @@ def fetch(repo, **options):
     finally:
         finished.set()
         watcher.join()
+
+
+OFFICIAL = "https://huggingface.co"
+MIRROR = "https://hf-mirror.com"
+
+
+def retry_after(value):
+    if value:
+        try:
+            if value.isascii() and value.isdigit():
+                return int(value)
+            return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return None
+
+
+def download_error(error):
+    """Hub may wrap a transport error in LocalEntryNotFoundError."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        response = getattr(error, "response", None)
+        if response is not None:
+            code = response.status_code
+            if code in (408, 429) or 500 <= code < 600:
+                return ("limited" if code == 429 else "network", retry_after(response.headers.get("Retry-After")))
+            return "remote", None
+        if isinstance(error, (httpx.TransportError, ConnectionError, TimeoutError)):
+            return "network", None
+        if isinstance(error, OSError):
+            if error.errno == errno.ENOSPC:
+                return "space", None
+            if error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                return "permission", None
+            if str(error).startswith("Consistency check failed:"):
+                return "network", None
+        error = error.__cause__ or error.__context__
+    return "other", None
+
+
+def fetch_voice(repo, revision, files, path):
+    mode = os.environ.get("VORELA_VOICE_SOURCE", "auto")
+    retries = int(os.environ.get("VORELA_VOICE_RETRIES", "2"))
+    primary = os.environ.get("HF_ENDPOINT", OFFICIAL).rstrip("/") if mode == "auto" else OFFICIAL
+    endpoint = MIRROR if mode == "mirror" else primary
+    for attempt in range(retries + 1):
+        source = "mirror" if endpoint == MIRROR else "official" if endpoint == OFFICIAL else "custom"
+        try:
+            fetch(repo, source=source, endpoint=endpoint, token=False if source == "mirror" else None, revision=revision,
+                  allow_patterns=list(files), local_dir=path)
+            # Older Hub clients can return a partial directory after a network failure.
+            if not all((Path(path) / name).is_file() for name in files):
+                raise ConnectionError("Incomplete voice model snapshot")
+            return
+        except Exception as error:
+            reason, delay = download_error(error)
+            if reason not in ("network", "limited") or attempt == retries:
+                report("download_error", reason=reason)
+                raise
+        if mode == "auto" and attempt >= 1 and reason == "network":
+            endpoint = MIRROR
+        delay = delay if delay is not None else min(5 * 2**attempt, 60)
+        report("retry", reason=reason, attempt=attempt + 1, delay=delay,
+               source="mirror" if endpoint == MIRROR else source)
+        time.sleep(delay)
 
 
 if __name__ == "__main__":

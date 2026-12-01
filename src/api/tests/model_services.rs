@@ -25,6 +25,28 @@ const ROUTE_TEST: &str =
 const EXTERNAL: &str = "该服务不是由当前 Vorela 启动，请手动关闭对应进程";
 const WAIT: Duration = Duration::from_secs(3);
 
+#[tokio::test]
+async fn voice_launch_validates_download_options_before_starting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = isolated_app(dir.path())?;
+    let api = TestApi::start(&app).await?;
+    for body in [
+        json!({"source":"unknown"}),
+        json!({"max_retries":6}),
+        json!({"read_timeout":0}),
+    ] {
+        let response = api
+            .request(Method::POST, "/api/voice")
+            .bearer_auth(&app.tokens.admin)
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(app.voice_service.process.lock().await.is_none());
+    }
+    Ok(())
+}
+
 fn isolated_app(dir: &Path) -> Result<App> {
     let mut app = Inner::new(dir.into())?;
     let inner = Arc::get_mut(&mut app).unwrap();
@@ -356,7 +378,7 @@ async fn an_external_listener_stays_unmanaged_while_a_launcher_is_alive() -> Res
         assert_eq!(state["starting"], false);
         if matches!(service, ModelService::Voice) {
             lock(&app.conf).live_language = "zh".into();
-            assert!(service.launch(&app).await.is_err());
+            assert!(service.launch(&app, Default::default()).await.is_err());
             assert!(local.process.lock().await.is_some());
         }
         assert_eq!(

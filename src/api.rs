@@ -394,7 +394,17 @@ async fn media(State(app): S, b: Bytes) -> Api<Json<Value>> {
 }
 fn model_service(service: services::ModelService) -> MethodRouter<App> {
     get(move |State(app): S| async move { Json(service.status(&app).await) })
-        .post(move |State(app): S| async move { service_message(service.launch(&app).await) })
+        .post(move |State(app): S, body: Bytes| async move {
+            let options = if matches!(service, services::ModelService::Voice) && !body.is_empty() {
+                let options: services::VoiceDownload =
+                    serde_json::from_slice(&body).context("语音模型下载参数无效")?;
+                options.validate()?;
+                options
+            } else {
+                Default::default()
+            };
+            service_message(service.launch(&app, options).await)
+        })
         .delete(move |State(app): S| async move { service_message(service.stop_user(&app).await) })
 }
 fn service_message(message: Result<&str>) -> Api<Json<Value>> {

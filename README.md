@@ -18,6 +18,10 @@
 - **排节目**　观众可从已导入的曲库点歌。唱歌期间收到的礼物会留到曲终答谢。舞台也能播放已导入的舞蹈视频。
 - **先排练**　本机试听可以检查台词和回复。用 OBS 录一小段，再回放检查声音、口型和画面。
 
+## 安装
+
+在 Apple Silicon Mac（macOS 14 或更新版本）下载 DMG，打开后把 Vorela 拖入「应用程序」。当前发布包使用临时签名，未经 Apple 公证。首次启动若被系统拦截，可在「系统设置 → 隐私与安全性」确认打开。音频处理需要 FFmpeg，本机模型需要 uv，可运行 `brew install ffmpeg uv` 安装。[下载最新版](https://github.com/JASON-QWeb/Vorela/releases/latest)
+
 ## 从源码运行
 
 在 Apple Silicon Mac 安装 Xcode Command Line Tools、Rust 稳定版和 Python 3。音频处理需要 FFmpeg，使用本机模型还需要 uv。
