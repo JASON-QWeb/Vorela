@@ -20,7 +20,7 @@
 
 ## 安装
 
-在 Apple Silicon Mac（macOS 14 或更新版本）下载 DMG，打开后把 Vorela 拖入「应用程序」。当前发布包使用临时签名，未经 Apple 公证。首次启动若被系统拦截，可在「系统设置 → 隐私与安全性」确认打开。音频处理需要 FFmpeg，本机模型需要 uv，可运行 `brew install ffmpeg uv` 安装。[下载最新版](https://github.com/JASON-QWeb/Live3D/releases/latest)
+在 Apple Silicon Mac（macOS 14 或更新版本）下载 DMG，打开后把 Vorela 拖入「应用程序」。当前发布包使用临时签名，未经 Apple 公证。首次启动若被系统拦截，可在「系统设置 → 隐私与安全性」确认打开。音频处理需要 FFmpeg，本机模型需要 uv，可运行 `brew install ffmpeg uv` 安装。[下载最新版](https://github.com/JASON-QWeb/Vorela/releases/latest)
 
 ## 从源码运行
 
