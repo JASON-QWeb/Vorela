@@ -430,6 +430,7 @@ const startupSteps = {
   env: [1, "准备 Python 环境"],
   packages: [2, "下载运行依赖"],
   download: [3, "下载模型权重"],
+  retry: [3, "等待重试"],
   load: [4, "加载模型"],
 };
 
@@ -444,15 +445,20 @@ function showProgress(prefix, progress) {
   box.hidden = !progress;
   if (!progress) return;
   const [step, label] = startupSteps[progress.stage];
+  const source = { official: t("官方源"), custom: t("自定义源"), mirror: t("国内镜像") }[progress.source];
   const meter = box.querySelector(".meter");
   const known = progress.total > 0;
   const ratio = known ? Math.min(1, progress.done / progress.total) : 0;
-  el(prefix + "ProgressStep").textContent = t("第 {0}/4 步 · {1}", step, t(label));
+  el(prefix + "ProgressStep").textContent = t("第 {0}/4 步 · {1}", step, source ? t("{0}（{1}）", t(label), source) : t(label));
   el(prefix + "ProgressValue").textContent = known
     ? megabytes(progress.done) + " / " + megabytes(progress.total) + " · " + Math.floor(ratio * 100) + "%"
     : progress.done > 0
       ? t("已下载 {0}", megabytes(progress.done))
       : "";
+  if (progress.stage === "retry") {
+    const reason = progress.reason === "limited" ? t("下载源限流") : t("网络连接失败");
+    el(prefix + "ProgressValue").textContent = t("{0}，{1} 秒后第 {2} 次重试", reason, progress.delay, progress.attempt);
+  }
   meter.classList.toggle("is-indeterminate", !known);
   meter.firstElementChild.style.width = known ? (ratio * 100).toFixed(1) + "%" : "";
   if (known) meter.setAttribute("aria-valuenow", String(Math.floor(ratio * 100)));
@@ -626,6 +632,7 @@ export function setupConfig(updated, liveUpdated = () => {}) {
   onLiveUpdate = liveUpdated;
   el("settings").addEventListener("submit", (e) => e.preventDefault());
   el("settings").addEventListener("input", ({ target }) => {
+    if (target.id === "voiceSource") return;
     if (liveAudio.supports(target.name)) liveInputDrafts.add(target.name);
     else dirty = true;
   });
@@ -714,7 +721,8 @@ function bindServiceControls() {
     for (const [verb, method] of [["start", "POST"], ["stop", "DELETE"]]) {
       action(verb + id, async () => {
         try {
-          notify(tr((await api(path, undefined, method)).message));
+          const options = id === "Voice" && verb === "start" ? { source: el("voiceSource").value } : undefined;
+          notify(tr((await api(path, options, method)).message));
           pendingServices.add(id.toLowerCase());
         } finally {
           await voiceStatus();

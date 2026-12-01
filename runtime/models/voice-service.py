@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Response
 import mlx.core as mx
 from mlx_audio.audio_io import write
 from mlx_audio.tts import load
-from model_fetch import fetch, report
+from model_fetch import fetch_voice, report
 import numpy as np
 from pydantic import BaseModel, constr
 import uvicorn
@@ -45,7 +45,7 @@ class SpeechRequest(BaseModel):
 def checkpoint(repo, revision, files, model_type):
     path = Path(os.environ["HF_HOME"]) / "tts" / repo.split("/")[-1]
     if not all((path / name).is_file() for name in files):
-        fetch(repo, revision=revision, allow_patterns=list(files), local_dir=path)
+        fetch_voice(repo, revision, files, path)
         report("load")
     return load(str(path), model_type=model_type)
 

@@ -49,3 +49,11 @@ Rust 单元测试随模块存放。抖音模块另有 4,006 条上游 Go 输出�
 运行 `uv run tests/browser/studio_controls.py` 可用本机 Chrome 验证曲库播放、凭据保存和输入字数。测试需要 FFmpeg，并在临时数据目录启动控制台。
 
 `target/` 是 Cargo 缓存，`dist/` 是发布产物。本机的 `.env`、角色素材 `avatars/`、设计过程文件 `design/` 和录制输出 `output/` 由 Git 忽略。打包时只有构建脚本列出的角色文本会被选入；同一提交在没有这些可选文本的机器上仍能构建。
+
+## 语音模型下载与发布
+
+`POST /api/voice` 支持空请求，也可传 JSON，例如 `{"source":"auto","max_retries":2,"read_timeout":30}`。设置仅用于本次启动。自动模式先用 Hugging Face 官方源（已设置 `HF_ENDPOINT` 时沿用该地址），遇到网络故障先原源重试一次，仍然失败时改用 HF-Mirror 上的相同版本。限流时优先按 Retry-After 等待。指定 `official` 或 `mirror` 会始终使用所选源。
+
+应用层最多重试 0–5 次，默认 2 次。设为 0 关闭应用层重试与切源。读取超时可设为 1–300 秒，省略时沿用下载库环境配置。停止本机 MLX 会同时停止下载及重试等待。
+
+在 Mac 上运行 `./scripts/build-dmg.sh` 可生成当前架构的 DMG。GitHub Actions 在主分支推送和 PR 时运行测试、构建 Apple Silicon DMG。发布时更新 Cargo 包版本及锁文件，并推送与包版本相同的 `vX.Y.Z` 标签。标签构建通过后，工作流自动将 DMG 附加到对应的 GitHub Release。

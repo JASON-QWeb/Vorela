@@ -497,4 +497,5 @@ input[type="file"]::file-selector-button:hover {
   overflow-wrap: anywhere;
 }
 
+.service-buttons .voice-source { width: auto; padding-block: 4px; }
 .service-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
