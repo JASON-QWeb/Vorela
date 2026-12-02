@@ -1,36 +1,44 @@
 /* ==========================================================================
-   THE UNIFIED SWISS BENTO SHEET
+   STUDIO & SETTINGS CARDS
    ========================================================================== */
 .bento-sheet {
   display: grid;
-  gap: 1px;
-  background: var(--hairline);
-  border: 1px solid var(--border);
-  border-radius: var(--r-sheet);
-  overflow: hidden;
-  box-shadow: var(--shadow-sheet);
+  grid-template-columns: minmax(0, .95fr) minmax(0, 1.12fr) minmax(0, 1fr);
+  gap: 16px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  overflow: visible;
+  box-shadow: none;
+}
+
+.panel-column {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
 }
 
 .bento-cell {
   background: var(--surface);
-  padding: 26px 28px;
+  padding: 22px 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-frame);
+  box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
   min-width: 0;
 }
 
-/* Panels stack independently in monitoring, operation and media columns. */
-.bento-sheet {
-  grid-template-columns: minmax(0, .95fr) minmax(0, 1.12fr) minmax(0, 1fr);
-  background: var(--surface);
+.cell-monitor {
+  background: radial-gradient(120% 60% at 50% 0%, rgba(30, 215, 96, 0.10) 0%, rgba(24, 24, 24, 0) 68%),
+    var(--surface);
 }
-.panel-column { min-width: 0; }
-.panel-column + .panel-column { border-left: 1px solid var(--hairline); }
-.panel-column > section + section { border-top: 1px solid var(--hairline); }
+
 .model-fields { margin-top: 16px; }
 .service-launchers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .service-launchers .service-banner { margin-top: 10px; overflow-wrap: anywhere; }
-#avatarPreview { display: block; width: 100%; height: 160px; object-fit: contain; background: var(--surface-subtle); border-radius: var(--r-control); }
+#avatarPreview { display: block; width: 100%; height: 160px; object-fit: contain; background: var(--surface-well); border-radius: var(--r-control); }
 
 /* Cell Header & Copy */
 .cell-top {
@@ -48,7 +56,7 @@
   border-radius: var(--r-chip);
   background: var(--surface-well);
   border: 1px solid var(--hairline);
-  color: #52525b;
+  color: var(--ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -68,7 +76,7 @@
 .bento-cell h2 {
   margin: 0;
   font-size: 16px;
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1.3;
   color: var(--ink);
@@ -98,7 +106,7 @@
 }
 
 .status-chip {
-  background: var(--surface-well);
+  background: var(--surface-subtle);
   border: 1px solid var(--hairline);
   color: var(--body);
 }
@@ -114,7 +122,7 @@
 }
 
 .clock-pill {
-  background: var(--surface);
+  background: var(--surface-subtle);
   border: 1px solid var(--border);
   color: var(--ink);
   font-weight: 600;
@@ -131,7 +139,7 @@
 }
 
 .audit-pill {
-  background: var(--surface);
+  background: var(--surface-subtle);
   border: 1px solid var(--border);
   color: var(--ink-soft);
   font-size: 10.5px;
@@ -145,7 +153,7 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--live);
+  background: var(--muted);
   display: inline-block;
 }
 
@@ -172,7 +180,7 @@
   aspect-ratio: 4 / 3;
   min-height: 224px;
   flex: 1 1 auto;
-  background: var(--surface-subtle);
+  background: #0D0D0D;
   border: 1px solid var(--hairline);
   border-radius: var(--r-frame);
   overflow: hidden;
@@ -183,8 +191,7 @@
 }
 
 .screen[data-has-frame="true"] {
-  background: #0d0d0f;
-  border-color: #27272a;
+  border-color: var(--border-strong);
 }
 
 .screen img {
@@ -201,7 +208,7 @@
   position: absolute;
   inset: 14px;
   pointer-events: none;
-  --g: rgba(17, 17, 19, 0.14);
+  --g: rgba(255, 255, 255, 0.16);
   background:
     linear-gradient(var(--g), var(--g)) left top/12px 1px,
     linear-gradient(var(--g), var(--g)) left top/1px 12px,
@@ -273,7 +280,7 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #d4d4d8;
+  background: var(--muted);
   flex-shrink: 0;
 }
 
@@ -322,16 +329,16 @@
 }
 
 .segmented button:hover {
-  background: transparent;
+  background: var(--surface-hover);
   color: var(--ink);
   transform: none;
 }
 
 .segmented button[aria-pressed="true"] {
-  background: var(--surface);
-  color: var(--ink);
-  font-weight: 600;
-  box-shadow: 0 1px 3px rgba(17, 17, 19, 0.08);
+  background: var(--ink);
+  color: var(--bg);
+  font-weight: 700;
+  box-shadow: var(--shadow-pill);
 }
 
 .char-hint {
@@ -415,7 +422,7 @@ audio {
   margin-top: 16px;
   padding: 10px 14px;
   border-radius: 12px;
-  background: var(--surface-subtle);
+  background: var(--surface-well);
   border: 1px solid var(--hairline);
   display: flex;
   align-items: center;
@@ -433,7 +440,7 @@ audio {
 .signal-eq span {
   width: 3px;
   border-radius: 99px;
-  background: #d4d4d8;
+  background: var(--muted);
   transition: background-color 180ms var(--ease);
 }
 
@@ -455,6 +462,7 @@ audio {
 
 .signal-strip[data-live="true"] .signal-eq span {
   background: var(--live);
+  box-shadow: 0 0 8px rgba(30, 215, 96, 0.45);
 }
 
 .signal-strip[data-speaking="true"] .signal-eq span {
@@ -577,15 +585,6 @@ audio {
   color: var(--body);
 }
 
-.mixer-item input[type="range"] {
-  width: 100%;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  accent-color: var(--ink);
-  cursor: pointer;
-}
-
 .mixer-sync {
   flex: 0 0 108px;
 }
@@ -610,6 +609,8 @@ audio {
 .event-list {
   flex: 1 1 auto;
   overflow-y: auto;
+  scrollbar-color: #383838 transparent;
+  scrollbar-width: thin;
   max-height: 310px;
   min-height: 220px;
   display: flex;
@@ -625,7 +626,8 @@ audio {
   gap: 12px;
   padding: 20px 12px;
   text-align: center;
-  background: var(--surface-subtle);
+  background: var(--surface-well);
+  color: var(--body);
   border: 1px solid var(--hairline);
   border-radius: var(--r-frame);
 }
@@ -634,9 +636,9 @@ audio {
   width: 44px;
   height: 44px;
   border-radius: 50%;
-  background: var(--surface-well);
+  background: var(--surface-subtle);
   border: 1px solid var(--hairline);
-  color: #52525b;
+  color: var(--ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -686,7 +688,7 @@ audio {
   font-size: 11px;
   font-weight: 600;
   color: var(--ink-soft);
-  background: var(--surface-well);
+  background: var(--surface-subtle);
   border: 1px solid var(--hairline);
   border-radius: var(--r-pill);
   padding: 2px 8px;

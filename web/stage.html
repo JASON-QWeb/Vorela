@@ -8,10 +8,15 @@
     <link rel="icon" type="image/png" href="/mark.png" />
     <style>
       :root {
-        --sans: "SF Pro Display", "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue",
-          sans-serif;
+        color-scheme: dark;
+        --sans: "Circular Std", "Circular", "Plus Jakarta Sans", "Inter", "SF Pro Display", -apple-system,
+          BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
         --mono: "SF Mono", ui-monospace, Menlo, monospace;
         --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+        --accent: #1ED760;
+        --accent-hover: #3BE477;
+        --accent-active: #19B851;
+        --accent-ink: #000000;
       }
       * {
         box-sizing: border-box;
@@ -28,7 +33,7 @@
         -webkit-font-smoothing: antialiased;
       }
       body.no-token {
-        background: #f5f5f7;
+        background: #121212;
       }
       #picture video {
         object-fit: contain !important;
@@ -40,11 +45,40 @@
         width: 100%;
         height: 100%;
         object-fit: contain;
-        background: black;
+        background: #000000;
+      }
+      #resume,
+      #danceUnlock,
+      .takeover-btn {
+        background: var(--accent);
+        color: var(--accent-ink);
+        border: 0;
+        border-radius: 9999px;
+        font: 700 14.5px/1.2 var(--sans);
+        cursor: pointer;
+        box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.6);
+        transition: background-color 150ms var(--ease), box-shadow 150ms var(--ease), transform 120ms var(--ease);
+      }
+      #resume:hover,
+      #danceUnlock:hover,
+      .takeover-btn:hover {
+        background: var(--accent-hover);
+        box-shadow: 0 8px 24px -6px rgba(30, 215, 96, 0.45);
+      }
+      #resume:active,
+      #danceUnlock:active,
+      .takeover-btn:active {
+        background: var(--accent-active);
+      }
+      #resume:focus-visible,
+      #danceUnlock:focus-visible,
+      .takeover-btn:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
       }
       #danceUnlock {
         position: fixed; z-index: 21; left: 50%; top: 50%;
-        transform: translate(-50%, -50%); padding: 12px 20px; border-radius: 20px;
+        transform: translate(-50%, -50%); padding: 12px 20px;
       }
       #sub {
         position: absolute;
@@ -54,10 +88,10 @@
         max-width: min(88%, 1080px);
         padding: 0.36em 0.72em;
         border-radius: 14px;
-        background: rgba(17, 17, 19, 0.72);
+        background: rgba(18, 18, 18, 0.78);
         backdrop-filter: blur(10px);
         -webkit-backdrop-filter: blur(10px);
-        border: 1px solid rgba(255, 255, 255, 0.12);
+        border: 1px solid rgba(255, 255, 255, 0.10);
         text-align: center;
         color: #ffffff;
         font: 600 clamp(18px, 3.2vmin, 54px) / 1.4 var(--sans);
@@ -79,31 +113,14 @@
         display: inline-flex;
         align-items: center;
         gap: 10px;
-        background: #ffffff;
-        color: #111113;
-        border: 1px solid rgba(17, 17, 19, 0.1);
         padding: 13px 22px;
-        border-radius: 9999px;
-        font: 600 14.5px/1.2 var(--sans);
         letter-spacing: -0.01em;
-        cursor: pointer;
-        box-shadow:
-          0 2px 6px rgba(0, 0, 0, 0.2),
-          0 16px 36px -8px rgba(0, 0, 0, 0.5);
-        transition:
-          background-color 150ms var(--ease),
-          transform 120ms var(--ease);
       }
       #resume:hover {
-        background: #f4f4f6;
         transform: translate(-50%, calc(-50% - 1px));
       }
       #resume:active {
         transform: translate(-50%, -50%) scale(0.98);
-      }
-      #resume:focus-visible {
-        outline: 2px solid #ffffff;
-        outline-offset: 3px;
       }
       #resume svg {
         width: 17px;
@@ -120,15 +137,16 @@
         display: grid;
         place-items: center;
         padding: 24px;
-        background: #f5f5f7;
+        background: #121212;
       }
       .stage-card {
         width: min(440px, 100%);
-        background: #ffffff;
-        border: 1px solid #e4e4ea;
+        background: radial-gradient(120% 60% at 50% 0%, rgba(30, 215, 96, 0.10) 0%, rgba(24, 24, 24, 0) 68%),
+          #181818;
+        border: 1px solid rgba(255, 255, 255, 0.08);
         border-radius: 24px;
         padding: 32px 30px;
-        box-shadow: 0 1px 2px rgba(17, 17, 19, 0.03), 0 16px 36px -18px rgba(17, 17, 19, 0.08);
+        box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.65), 0 2px 6px rgba(0, 0, 0, 0.4);
         display: flex;
         flex-direction: column;
         gap: 14px;
@@ -150,11 +168,11 @@
         gap: 6px;
         padding: 4px 10px;
         border-radius: 9999px;
-        background: #ffffff;
-        border: 1px solid #e4e4ea;
+        background: #1F1F1F;
+        border: 1px solid rgba(255, 255, 255, 0.10);
         font: 600 10.5px/1.2 var(--mono);
         letter-spacing: 0.05em;
-        color: #27272a;
+        color: #EAEAEA;
       }
       .stage-pill i {
         width: 6px;
@@ -165,15 +183,15 @@
       .stage-card h1 {
         margin: 4px 0 0;
         font-size: 19px;
-        font-weight: 600;
+        font-weight: 700;
         letter-spacing: -0.025em;
-        color: #111113;
+        color: #FFFFFF;
       }
       .stage-card p {
         margin: 0;
         font-size: 13.5px;
         line-height: 1.6;
-        color: #63666e;
+        color: #B3B3B3;
       }
       #occupiedNotice {
         position: fixed;
@@ -182,21 +200,13 @@
         display: grid;
         place-items: center;
         padding: 24px;
-        background: rgba(17, 17, 19, 0.86);
+        background: rgba(18, 18, 18, 0.86);
       }
       .takeover-btn {
         align-self: flex-start;
         margin-top: 4px;
-        border: 0;
-        background: #111113;
-        color: #ffffff;
-        border-radius: 9999px;
         padding: 10px 18px;
-        font: 600 13.5px/1.2 var(--sans);
-        cursor: pointer;
-      }
-      .takeover-btn:hover {
-        background: #27272a;
+        font-size: 13.5px;
       }
       [hidden] {
         display: none !important;

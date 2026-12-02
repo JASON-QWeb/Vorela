@@ -50,6 +50,11 @@ static void installMenus(AvatarDesktop *desktop) {
                               NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
     NSWindow *window = [[NSWindow alloc] initWithContentRect:rect styleMask:style
                                                     backing:NSBackingStoreBuffered defer:NO];
+    window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    window.backgroundColor = [NSColor colorWithSRGBRed:18.0/255.0 green:18.0/255.0 blue:18.0/255.0 alpha:1.0];
+    if (@available(macOS 12.0, *)) {
+        view.underPageBackgroundColor = window.backgroundColor;
+    }
     window.releasedWhenClosed = NO;
     window.title = title;
     window.delegate = self;
