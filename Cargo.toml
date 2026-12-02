@@ -1,6 +1,6 @@
 [package]
 name = "vorela"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "A macOS live studio for interactive avatar speech, audience chat, and stage cues"
