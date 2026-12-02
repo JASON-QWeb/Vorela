@@ -1,46 +1,75 @@
 <div align="center">
 
-<img src="web/mark.png" width="96" height="96" alt="Vorela 图标" />
+<img src="web/mark.png" width="96" height="96" alt="Vorela icon" />
 
 # Vorela
 
-**在 Mac 上让数字人回弹幕，用 OBS 播出。**
+**Turn a single photo into an AI live host — singing, chatting, showcasing products, and replying to live chat in real time.**
 
-[直播操作手册](docs/live-guide.md) · [开发与打包](docs/development.md) · [来源与授权](NOTICE.md)
+English · [简体中文](README_CN.md)
+
+[Live Guide](docs/live-guide.md) · [Development & Packaging](docs/development.md) · [Credits & Notices](NOTICE.md)
 
 </div>
 
-## 能做什么
+<p align="center">
+  <img src="assets/demo/studio-live-desk.gif" width="800" alt="Vorela English live console on macOS showing the real-time avatar monitor, YouTube chat queue, and song request controls" />
+</p>
 
-在控制台输入台词，或让数字人回复直播间的弹幕。对话和语音合成可以在 Apple Silicon Mac 上运行。Vidu S2 根据单人角色图或账户里的形象 ID 生成实时画面，OBS 负责录制和推流。当前版本不支持 VRM、GLB 或骨骼渲染。
+<p align="center"><sub>Vorela Live Studio — monitor your avatar, trigger AI replies, and queue song requests from one desk (English &amp; Chinese UI).</sub></p>
 
-- **接弹幕**　内置抖音直播间连接，支持 YouTube Data API 和本机事件接入。可以只看消息，也可以开启朗读、自动回复或礼物答谢。
-- **排节目**　观众可从已导入的曲库点歌。唱歌期间收到的礼物会留到曲终答谢。舞台也能播放已导入的舞蹈视频。
-- **先排练**　本机试听可以检查台词和回复。用 OBS 录一小段，再回放检查声音、口型和画面。
+## Live Showcase
 
-## 安装
+Ready for YouTube, TikTok, Douyin, and more — from landscape acoustic sets to portrait gaming, product showcases, and casual hangouts.
 
-在 Apple Silicon Mac（macOS 14 或更新版本）下载 DMG，打开后把 Vorela 拖入「应用程序」。当前发布包使用临时签名，未经 Apple 公证。首次启动若被系统拦截，可在「系统设置 → 隐私与安全性」确认打开。音频处理需要 FFmpeg，本机模型需要 uv，可运行 `brew install ffmpeg uv` 安装。[下载最新版](https://github.com/JASON-QWeb/Vorela/releases/latest)
+<p align="center">
+  <img src="assets/demo/youtube-acoustic.gif" width="640" alt="16:9 YouTube Live stream of an AI avatar playing acoustic guitar and singing with live chat on the right" />
+</p>
+<p align="center">
+  <img src="assets/demo/tiktok-gaming.gif" width="250" alt="9:16 TikTok Live gaming stream with the AI avatar reacting to viewer comments" />
+  &nbsp;&nbsp;
+  <img src="assets/demo/douyin-heart-wink.gif" width="250" alt="9:16 Douyin Live stream with the AI avatar making a heart gesture and winking at the camera" />
+</p>
 
-## 从源码运行
+## What It Does
 
-在 Apple Silicon Mac 安装 Xcode Command Line Tools、Rust 稳定版和 Python 3。音频处理需要 FFmpeg，使用本机模型还需要 uv。
+**No 3D rigging.** Upload a single portrait photo (or use an avatar ID) to drive real-time lip-sync and expressions via Vidu. Dialogue and speech synthesis run locally on Apple Silicon Macs (MLX), and OBS handles recording and broadcasting.
+
+- **Real-time live chat** — Built-in Douyin listener, YouTube Data API v3 integration, and a local HTTP ingest endpoint for TikTok or custom tools. Monitor chat only, or turn on auto-read, AI replies, and gift thank-yous.
+- **Singing, dancing &amp; product showcases** — Let viewers request songs or run scheduled sets (gifts arriving mid-song are queued and thanked once the song finishes), cut to imported dance clips, or pair custom scripts with live handheld reference images to showcase products and answer questions.
+- **Rehearse locally before going live** — Dialogue and voice run on your Mac, so you can preview lines and AI replies while Vidu stays idle, then record a quick OBS test clip to check audio and lip-sync before spending credits.
+
+## Install
+
+Requires an Apple Silicon Mac running **macOS 14 or later**.
+
+1. Download the latest DMG from [GitHub Releases](https://github.com/JASON-QWeb/Vorela/releases/latest), open it, and drag **Vorela** into Applications.
+   > If macOS blocks the first launch, allow it under **System Settings → Privacy & Security**.
+2. Install FFmpeg (for audio processing) and `uv` (for local MLX models):
+
+```sh
+brew install ffmpeg uv
+```
+
+## Run from Source
+
+On an Apple Silicon Mac with Xcode Command Line Tools, stable Rust, and Python 3 installed:
 
 ```sh
 brew install ffmpeg uv
 cargo run --locked
 ```
 
-要生成可双击的应用，在仓库根目录运行 `./scripts/build-macos.sh`，然后打开 `dist/Vorela.app`。打包分发和服务模式见[开发文档](docs/development.md)。
+To build a clickable app bundle, run `./scripts/build-macos.sh` from the repository root and open `dist/Vorela.app`. See [docs/development.md](docs/development.md) for packaging, DMG builds, and headless server mode.
 
-## 第一次开播
+## First Stream
 
-1. 在设置里启动本机 MLX 和本机对话服务。等模型就绪后，在直播台输入一句台词，点「本机试听」。
-2. 打开 OBS Studio 28 或更新版本，启用 WebSocket 服务器。在 Vorela 的设置里点「建立 Vorela 场景」，再用「舞台试音」检查录制结果。
-3. 保存 Vidu 密钥和角色图，点「开始连线」并核对时限和费用。需要推流时，在 OBS 设置栏填写直播平台提供的地址和推流码，点「开始直播」。
+1. **Rehearse locally** — Open **Settings**, click **Start local MLX** and **Start local chat**. Once both models are ready, type a line in **Studio** and click **Preview locally**.
+2. **Set up OBS** — Open OBS Studio 28 or later and enable the WebSocket server. In Vorela **Settings**, click **Create Vorela scene**, then run **Stage sound check** and check an OBS recording to verify audio and video.
+3. **Connect Vidu & go live** — Save your Vidu API key and a portrait photo (or avatar ID), click **Start session**, and confirm the time limit and estimated cost. When ready to broadcast, enter your platform's stream URL and key in OBS settings and click **Go live**.
 
-**下播后记得结束 Vidu 连线。** OBS 停止推流后，Vidu 会继续计费，直到你结束连线或达到设定时限。默认时限为 5 分钟，费用以平台结算为准。[直播操作手册](docs/live-guide.md#先排练再连线)
+> **Remember to end the Vidu session when you finish streaming.** Stopping the OBS broadcast does not end the Vidu session; billing continues until you click **End session** or reach the session time limit (default: 5 minutes). Final charges follow Vidu's platform billing. See [docs/live-guide.md](docs/live-guide.md#2-three-steps-to-go-live) for details.
 
-## 许可证
+## License
 
-Vorela 使用 MIT 许可证。抖音协议移植、模型和 SDK 的来源见授权说明。[LICENSE](LICENSE) · [NOTICE.md](NOTICE.md)
+Vorela is released under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for third-party attributions, Douyin protocol notices, and model/SDK terms.

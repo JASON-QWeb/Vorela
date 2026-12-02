@@ -1,72 +1,146 @@
-# 直播操作手册
+# Live Guide
 
-## 在 Mac 上打开
+English · [简体中文](live-guide-cn.md)
 
-双击「Vorela.app」就会打开应用自己的控制台窗口。「打开舞台」会在同一个应用里打开第二个窗口。关闭控制台窗口后，直播任务继续运行，点 Dock 图标就能回到原来的页面。要结束应用和它启动的后台服务，按 ⌘Q，或在「设置」里点「退出 Vorela」。从旧版升级时，先在方便结束当前任务时退出旧控制台。
+## 1. Before You Stream
 
-右上角的「English / 中文」可以切换控制台界面语言。角色使用的语言在「设置 → 直播语言环境」里选择。
+### Requirements
 
-应用在 Apple M4 上构建和测试，使用本地签名。新机器需要 FFmpeg，跑本机模型还需要 uv。用 Homebrew 安装可以运行 `brew install ffmpeg uv`。推流需要 OBS Studio 28 或更新版本。[下载 OBS](https://obsproject.com/download)
+- **System**: Apple Silicon Mac (built and tested on Apple M4 with local ad-hoc signing).
+- **Dependencies**: FFmpeg for audio processing and `uv` for local models:
+  ```sh
+  brew install ffmpeg uv
+  ```
+- **Streaming**: [OBS Studio](https://obsproject.com/download) 28 or later.
 
-在「设置」里点「启动本机 MLX」和「启动本机对话」。第一次启动会安装 Python 环境并下载模型，状态条下方会显示进行到第几步、已经下载了多少。等两项都显示「已就绪」就可以试听。对话默认用 Qwen2.5-1.5B-Instruct 4bit，也可以填兼容的服务地址。若要用参考录音，语音服务得支持这个功能，还要填录音的逐字稿。[MLX Audio](https://github.com/Blaizzy/mlx-audio) · [MLX LM](https://github.com/ml-explore/mlx-lm)
+### Windows & Language
 
-## 先排练，再连线
+- Double-click `Vorela.app` to open the studio console; **Open stage** opens a second standalone stage window in the same app.
+- Closing the console window keeps active stream tasks running—click the Dock icon to bring it back. To quit the app and stop all background services it launched, press `⌘Q` or click **Quit Vorela** in **Settings**. Quit the older console before upgrading when your current tasks can safely stop.
+- Use **English / 中文** in the top-right corner to switch the UI language. Choose the avatar's spoken language under **Settings → Voice and stream language** (Chinese or English).
 
-1. 在「直播台 → 直接说话」输入一句台词，点「本机试听」。切到「AI 回复」再试一次，就能听到从生成回答到念出来的效果。这两步都可以在 Vidu 待机时完成。
-2. 在「设置 → OBS 场景与开播」点「打开 OBS」。这台 Mac 上没找到 OBS 时，这里会给出下载链接。在 OBS 的「设置 → 视频」选好画布和输出尺寸。竖屏可以用 720 × 1280。到「工具 → WebSocket 服务器设置」启用服务器。回到 Vorela，填上本机端口和密码，点「建立 Vorela 场景」，再到 OBS 选中「Vorela · 数字人」。建场景时会把舞台输出的音频监听设成「监听并输出」，舞台声音同时进入 OBS 推流和本机扬声器，Mac 版抖音直播伴侣这类采集系统声音的工具也能录到。OBS 虚拟摄像机本身不带声音。连接成功后，密码保存在 `.env`，之后可以留空。
-3. 把直播平台给的推流地址和推流码填进同一栏，点「保存到 OBS」。OBS 会把推流码保存到当前配置。地址相同时可以留空沿用，更换地址时要填写新地址对应的推流码。
-4. 确认舞台显示 WebRTC 和 H.264 可用。在 OBS 开始本地录制，回到控制台点「舞台试音」，然后看 OBS 混音器有没有电平，回放里能不能听到声音。也可以点「复制 OBS 地址」，把地址手动加到 OBS 的浏览器源，勾选通过 OBS 控制音频。独立舞台窗口和 OBS 共用一个 RTC 观看席位，切到 OBS 前先关掉独立舞台。
-5. 在「设置」里保存 Vidu 密钥，上传单人角色图或填写账户里的形象 ID。图片支持 PNG、JPEG 和 WebP，最大 8 MiB。两项都填了就用形象 ID。选好分辨率、动作库和连线时限后点「保存设置」。默认时限是 5 分钟。
-6. 点「开始连线」，确认时限和估算费用。连接就绪后，让角色说句话、做个动作，看看画面什么时候出来，人物有没有走样，嘴型能不能和声音对上。也回看一遍 OBS 录像。准备好后，在「设置 → OBS 场景与开播」点「开始直播」，确认后 OBS 开始推流，状态栏会显示直播时长和掉帧比例。点「结束直播」下播，再回直播台点「结束连线」，等页面显示「Vidu 已确认会话结束」。下播不会结束 Vidu 连线，连线会一直计费到你点「结束连线」或到时限。
+### Start Local Speech & Chat Models
 
-Vidu 组件版每秒收 1 积分，折合每分钟 1.875 元。连线 30 分钟约用 1,800 积分。到时限后，应用会向 Vidu 请求结束会话，费用以平台结算为准。断线时，应用只尝试恢复原来的会话。如果没查到会话是否创建或结束，控制台会留一条待核对记录，重启后也能继续查。[Vidu S2 参数与计费](https://platform.vidu.cn/vidu-stream/doc/s2-avatar/component/parameters)
+Open **Settings** and click **Start local MLX** and **Start local chat**. The first launch installs a Python environment and downloads the models; step progress and downloaded bytes appear below the status bar. Once both show **Ready**, you can preview speech locally.
 
-## 弹幕、自动播报与曲库
-
-在「设置 → 语音与直播环境」里选中文或英文。本机 MLX 一次只加载一种语音模型。中文用 Ming 3.0 0.5B 4-bit 的灵小柔，以 MLX 编译和五步推理运行。英文用 ZONOS3-Mini 的 Willow。
-
-进房欢迎、礼物答谢和唱完歌后的谢幕各有自己的话术。弹幕如果命中了指定的问答或跳过规则，就按规则处理。需要根据弹幕或礼物留言现场接话时，由语言模型生成回复。播报一条一条来，两条之间至少隔开设定的时间。
-
-在「设置 → 编辑话术」可以改当前直播语言的话术。文件保存在应用数据目录的 `prompts/<档案名>/` 下，中文是 `zh.json`，英文是 `en.json`。第一次加载时会沿用已保存的人设和欢迎词。如果项目里有 `avatars/cn/xiaorou_knowledge_base.txt`，中文档案会直接用它，改文件后自动生效。设置页会显示当前版本，保存时会检查磁盘上的版本有没有变。
-
-- `events` 按场景填写话术，每个场景可以放多句。应用会尽量避开最近念过的句子。
-- `chat_rules` 按弹幕内容匹配，可以用已有的问答、跳过这条弹幕，或准备几条可选回复。
-- `gift_rules` 可以按真实礼物名称和数量匹配已有的问答。
-
-只有能可靠认出是同一位观众的追问，才会带上最近两轮对话。没在唱歌时，角色会隔一段时间换句欢迎词，也会偶尔欢迎刚进房的观众。定时唱歌和弹幕点歌期间会暂停欢迎和循环动作。期间收到的礼物先记下来，等整首歌唱完、角色恢复自然神态后再统一答谢。中文直播时，进房欢迎会跳过用户名带英文字母的观众。需要答谢这类观众时，会称呼「老板」或「朋友」。
-
-先在「设置 → 互动、自动播报与弹幕」选直播平台，没选就不能保存设置。每个平台接收弹幕的方式不同，选好后只显示这个平台要填的项，也只运行这个平台的接收方式。再选收到弹幕后仅显示、自动朗读或自动回复。
-
-选 YouTube 时，弹幕走 YouTube Data API v3。在「连接凭据」保存 API Key，再填正在直播的视频 ID。
-
-选抖音时，填抖音直播间号就行，也可以粘贴 `live.douyin.com` 链接。Vorela 会自己连接直播间：先匿名取得 `ttwid`，读直播页和 web/enter 接口确认房间正在直播，再用签名后的 WebSocket 接收弹幕、礼物和进房。这部分的签名与解析移植自开源的 [douyinLive](https://github.com/jwwsjlm/douyinLive)，不是抖音官方接口，抖音改签名或风控时可能暂时失效。匿名连接受限时，可以在「连接凭据」保存登录后的抖音 Cookie。直播间未开播时，每 30 秒查一次，开播后自动接入。填好直播间号后，不用开始 Vidu 连线就会一直接收，弹幕、进房和礼物先显示在事件记录里，连线后再按上面的模式处理。同一组连击礼物合并成一条，连击结束或停顿 3 秒后统一答谢。
-
-内置连接失效时，可以在「高级：改用外部 douyinLive」填上 douyinLive 程序的完整路径和端口（默认 1089），Vorela 会改为启动它并读取它的输出，退出时一起关掉，日志在数据目录的 `douyin.log`。清空路径就回到内置连接。
-
-选 TikTok / 其他平台时，用有授权的本机采集工具推送弹幕。在设置里点「复制本机弹幕接入信息」，按复制的地址和令牌发送 JSON。这个接入入口不受平台选择影响，选了抖音或 YouTube 也照样能用。默认地址是 `POST http://127.0.0.1:19848/api/ingest`，请求头是 `Authorization: Bearer <接入令牌>`。
-
-| 字段 | 内容 |
+| Service | Default Model / Notes |
 | --- | --- |
-| `id` | 用于去重的事件 ID。优先使用平台 ID，重试时沿用同一个 ID |
-| `platform` | 可省略。可填 `douyin`、`tiktok`、`youtube` 或 `local` |
-| `kind` | `chat` 是弹幕，`gift` 是礼物，`join` 是进房。省略时按 `gift` 字段处理 |
-| `author` | 观众在平台上的显示名 |
-| `viewer_id` | 可省略。平台给的稳定观众 ID，用来认出同一个人的追问 |
-| `text` | 弹幕原文或礼物留言。进房事件可以留空，礼物事件填了 `gift_name` 也可以留空 |
-| `gift` | 兼容旧格式，填 `true` 按礼物处理 |
-| `gift_name` | 礼物在平台上的名称 |
-| `gift_count` | 礼物数量，默认是 `1` |
+| Local voice (Chinese) | Ming 3.0 0.5B 4-bit (compiled MLX, 5-step inference) |
+| Local voice (English) | ZONOS3-Mini (Willow) |
+| Local chat | Qwen2.5-1.5B-Instruct 4-bit, or any compatible custom endpoint |
 
-在「音频、参考图与曲库 → 舞蹈视频」导入录制好的 MP4、MOV 或 WebM 视频（每个最大 1 GiB）。打开舞台后，选择视频并点「播放舞蹈」。视频按原比例显示并播放原声，数字人和背景音乐在此期间静音。播完会自动回到当前画面，也可以随时点「返回当前画面」。导入的视频保存在本机，可重复播放。
+> Local MLX loads one voice model at a time. Voice cloning with a reference clip requires a speech service that supports it plus a transcript of the clip. Links: [MLX Audio](https://github.com/Blaizzy/mlx-audio) · [MLX LM](https://github.com/ml-explore/mlx-lm)
 
-曲库里的音频要手动导入，并有播放授权。每首最大 32 MiB，最长 10 分钟。开启点播后，观众发「点歌」加完整曲名，就能把这首歌排进队列。开启「定时自动唱歌」后，应用会按设置的间隔轮播曲库。
+---
 
-## 实测记录
+## 2. Three Steps to Go Live
 
-把录像文件路径传给 `python3 scripts/inspect-recording.py`，可以查看解码帧数和平均帧率。脚本也会列出最大的帧间隔，以及各条音轨相对画面的偏移。音轨偏移为正值表示声音较晚。时间戳可以帮你找到画面卡顿的位置，检查口型还得回看录像。应用包的 `Contents/Resources/inspect-recording.py` 也有这个脚本。
+### Step 1: Rehearse Locally (No Session Credits Used)
 
-在 Apple M4、macOS 26.6.2 和 OBS 32.0.4 上，测过本机中文问答和语音。测试也覆盖了控制台播放及 OBS 建场、录制，并确认了 OBS 内置浏览器能用 WebRTC 接收并解码 H.264。另用一套独立的 OBS 配置向本机 RTMP 接收端连续推流 1,805.333 秒。接收端解出 54,160 帧，画面是 720 × 1280，平均 30 fps。测试画面用的是项目图标，接收文件里能找到全部 7 段中文试音。
+1. In **Studio → Speak**, enter a line and click **Preview locally**.
+2. Switch to **AI reply** and try again to hear the full generate-to-speech flow.
 
-Vidu S2 做过一次约 5 分钟的非公开联测，用的是一张公版单人照片。等了 33.6 秒出首帧，OBS 录下 5 分 3 秒，Vidu 确认计费 264 秒。录像里能看到人物开口和转头，也能看到挥手和双手持杯的动作。打断长句后约 2.25 秒能听到新台词，重载 OBS 舞台后约 1.21 秒能再次看到人物。Vidu 确认移除道具后，杯沿和手部还留了约 20 秒残影。[人物照片](https://www.metmuseum.org/art/collection/search/267426) · [道具照片](https://www.metmuseum.org/art/collection/search/49831)
+Both steps run while Vidu stays idle, so you can tune scripts, voice, and pacing freely.
 
-联测里有本机测试员通过弹幕入口提问，录像中录到了自动回复。还需要用正式角色和目标直播间的真实弹幕验收，并完成一次 30 分钟公网实播。
+### Step 2: Set Up OBS & Run a Sound Check
+
+1. In **Settings → OBS scene and streaming**, click **Open OBS** (a download link appears if OBS is not installed).
+2. Configure two things in OBS:
+   - **Settings → Video**: set canvas and output resolution (`720 × 1280` works well for portrait streams).
+   - **Tools → WebSocket Server Settings**: enable the WebSocket server.
+3. Back in Vorela, enter the local port and password, click **Create Vorela scene**, and select `Vorela · 数字人` in OBS.
+   - Scene creation sets stage audio monitoring to **Monitor and Output**, routing audio to both the OBS broadcast and your Mac speakers (so system-audio capture tools can also pick it up; OBS Virtual Camera carries video only).
+   - After a successful connection, the password is saved in `.env` and can be left blank afterward.
+4. Enter your platform's stream URL and stream key in the same section and click **Save to OBS**. Leave the key blank to reuse it for the same URL; provide a new key whenever you switch URLs.
+5. Verify the stage reports WebRTC and H.264 as available, start a local recording in OBS, click **Stage sound check** in Vorela, and confirm both the OBS mixer meters and playback audio in the recording.
+
+> You can also click **Copy OBS URL** to add a Browser Source manually and check **Control audio via OBS**. The standalone stage window and OBS share one RTC viewer slot—close the standalone stage window before switching to OBS.
+
+### Step 3: Connect Vidu & Go Live
+
+1. In **Settings**, save your Vidu API key and either upload a single-person portrait photo (PNG, JPEG, or WebP, up to 8 MiB) or enter an avatar ID from your account (avatar ID takes precedence if both are set). Choose resolution, motion library, and session time limit (default: 5 minutes), then save.
+2. Click **Start session** and confirm the time limit and estimated cost. Once live, send a line and an action to check first-frame latency, likeness stability, and lip-sync, and review an OBS test recording.
+3. When ready, click **Go live** under **Settings → OBS scene and streaming**. The status bar tracks duration and dropped frames.
+4. To finish, click **End stream**, then return to **Studio** and click **End session** until you see **Vidu confirmed the session ended**.
+
+> **Billing reminder**: Stopping the OBS stream does **not** end the Vidu session. Billing continues until you click **End session** or hit the time limit. Vidu S2 component sessions cost 1 credit/sec (~¥1.875/min, ~1,800 credits per 30 min); final charges follow Vidu's platform billing. On disconnects, Vorela only tries to recover the existing session; if session creation or termination cannot be confirmed, a pending check stays in the console across restarts. [Vidu S2 Parameters & Pricing](https://platform.vidu.cn/vidu-stream/doc/s2-avatar/component/parameters)
+
+---
+
+## 3. Connect Live Chat Platforms
+
+Select your platform first under **Settings → Interaction, auto-broadcast & chat** (required before saving). Only fields and listeners for the chosen platform appear and run. Then choose the chat mode: **Show only**, auto-read, or auto-reply.
+
+### Douyin
+
+- Enter a room ID or paste a `live.douyin.com` URL.
+- Vorela fetches an anonymous `ttwid`, checks room status, and connects via signed WebSocket for chat, gifts, and arrivals. Offline rooms are polled every 30 seconds and joined automatically once live; events log even before a Vidu session starts.
+- Combo gifts are merged and thanked once the combo finishes or pauses for 3 seconds.
+- If anonymous access is restricted, save a logged-in Douyin cookie under credentials.
+- **Fallback**: Built-in signing and decoding are ported from [douyinLive](https://github.com/jwwsjlm/douyinLive) (unofficial; platform signature changes or anti-bot checks may interrupt it). If it breaks, set an external `douyinLive` binary path and port (default `1089`) under the advanced section; Vorela manages its process and writes `douyin.log`. Clear the path to return to the built-in listener.
+
+### YouTube
+
+- Uses YouTube Data API v3.
+- Save your API key under credentials and enter the active live video ID.
+
+### TikTok / Other Platforms (Local HTTP Ingest)
+
+Push events from any authorized local collector. Click **Copy local chat ingest info** in Settings and POST JSON using the copied URL and token. **This endpoint remains active regardless of the selected platform.**
+
+- Default URL: `POST http://127.0.0.1:19848/api/ingest`
+- Header: `Authorization: Bearer <token>`
+
+| Field | Description |
+| --- | --- |
+| `id` | Deduplication ID; prefer the platform event ID and reuse it on retries |
+| `platform` | Optional: `douyin`, `tiktok`, `youtube`, or `local` |
+| `kind` | `chat`, `gift`, or `join`; falls back to `gift` boolean if omitted |
+| `author` | Viewer display name |
+| `viewer_id` | Optional stable viewer ID for multi-turn follow-up matching |
+| `text` | Chat message or gift note (optional for `join`, or for `gift` when `gift_name` is set) |
+| `gift` | Legacy boolean; `true` treats the event as a gift |
+| `gift_name` | Gift name on the platform |
+| `gift_count` | Gift quantity (default `1`) |
+
+---
+
+## 4. Show Controls & Content
+
+### Scripts, Rules & Knowledge Base
+
+Edit scripts for the active language in **Settings → Edit scripts**. Files live under `prompts/<profile>/` in the app data directory (`zh.json` / `en.json`). Settings displays the current revision and checks for on-disk changes before saving.
+
+- `events`: Multiple candidate lines per scene (welcomes, gift thank-yous, post-song outros); Vorela avoids repeating recent lines.
+- `chat_rules`: Match chat text to preset answers, skip rules, or candidate replies; unmatched comments needing a reply go to the language model.
+- `gift_rules`: Match exact gift names and counts to preset thank-yous.
+- **Knowledge base**: If `avatars/cn/xiaorou_knowledge_base.txt` exists in the project, the Chinese profile loads it automatically and picks up edits live.
+
+### Welcome & Gift Behavior
+
+- Speech plays sequentially with at least the configured cooldown between utterances.
+- Follow-up context (last two turns) is attached only when a viewer can be reliably matched.
+- When not singing, the avatar rotates periodic welcomes and occasionally greets arrivals. In Chinese streams, arrival welcomes skip usernames containing Latin letters; when thanking those viewers, the avatar addresses them as "老板" or "朋友".
+
+### Song Library & Requests
+
+- Manually import licensed audio tracks (up to 32 MiB and 10 minutes each).
+- With **Song requests** enabled, viewers can queue tracks by sending a request with the full song title; **Scheduled song** rotates through the library on an interval.
+- Singing pauses welcomes and idle choreography; gifts arriving mid-song are queued and thanked together once the song finishes and the avatar returns to a natural pose.
+
+### Dance Videos
+
+- Import MP4, MOV, or WebM clips (up to 1 GiB each, stored locally for reuse) under **Audio, reference images and songs → Dance videos**.
+- With the stage open, select a clip and click **Play dance**. The video plays at its native aspect ratio with original audio while the avatar and BGM mute, then returns automatically (or immediately on demand).
+
+---
+
+## 5. Recording Inspection
+
+Pass any OBS recording to the inspection script (also bundled at `Contents/Resources/inspect-recording.py`):
+
+```sh
+python3 scripts/inspect-recording.py <path-to-recording>
+```
+
+It reports decoded frame count, average FPS, maximum frame gap, and audio-vs-video track offsets (positive means audio lags video). Use the timestamps to locate stutters, and watch playback to verify lip-sync.

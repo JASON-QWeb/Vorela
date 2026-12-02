@@ -1,16 +1,18 @@
-# 来源与授权
+# Credits & Notices
 
-本仓库的 Rust 会话与音频调度、直播控制台、舞台页、OBS 接口和启动脚本由项目贡献者编写，按 MIT 许可证发布。Vidu 适配器依据服务商公开的 S2 组件版接口实现。[项目许可证](LICENSE) · [Vidu S2 接口文档](https://platform.vidu.cn/vidu-stream/doc/s2-avatar/component/parameters)
+English · [简体中文](NOTICE_CN.md)
 
-Vidu 云端数字人服务由用户使用自己的账户接入，计费和使用范围遵循开放平台条款。使用者负责取得所用角色图、真人肖像、音色、参考图和音乐的相应授权，并按授权范围使用录播。[Vidu 用户协议](https://platform.vidu.cn/docs/terms-and-policies/user-policy)
+The Rust session and audio scheduler, live studio console, stage page, OBS integration, and launch scripts in this repository are authored by project contributors and released under the MIT License. The Vidu adapter is implemented against the provider's public S2 component API. [Project License](LICENSE) · [Vidu S2 API Docs](https://platform.vidu.cn/vidu-stream/doc/s2-avatar/component/parameters)
 
-舞台在需要时获取腾讯 TRTC Web SDK 5.21.0，校验 SHA-384 后保存在本机数据目录。SDK 及其服务使用条件由腾讯提供。OBS 通过公开的 obs-websocket v5 接口建立浏览器源。[TRTC 文档](https://web.sdk.qcloud.com/trtc/webrtc/v5/doc/en/TRTC.html) · [OBS WebSocket 协议](https://github.com/obsproject/obs-websocket/blob/master/docs/generated/protocol.md)
+Vidu cloud avatar sessions are accessed using your own account; billing and permitted use are governed by Vidu's open platform terms. You are responsible for obtaining the necessary rights for any character artwork, real-person likeness, voice, reference images, and music you use, and for complying with those terms in broadcasts and recordings. [Vidu User Policy](https://platform.vidu.cn/docs/terms-and-policies/user-policy)
 
-本机模型通过单独的 Python 环境下载。Ming、ZONOS 与 Qwen 的权重、所选音色、分词器与运行库分别遵循各自分发的条款。使用自己的克隆音色时，应取得对应声音及录音的授权。macOS 系统语音用于个人试听，公开播出请选择具备相应使用权的语音来源。[Ming 4-bit 模型卡](https://huggingface.co/jorgepb96/Ming-3.0-tts-0.5B-4bit) · [ZONOS3-Mini 模型卡](https://huggingface.co/mlx-community/ZONOS3-Mini) · [Qwen 模型卡](https://huggingface.co/mlx-community/Qwen2.5-1.5B-Instruct-4bit) · [MLX Audio](https://github.com/Blaizzy/mlx-audio) · [MLX LM](https://github.com/ml-explore/mlx-lm) · [Apple 软件许可](https://www.apple.com/legal/sla/)
+When needed, the stage downloads Tencent TRTC Web SDK 5.21.0, verifies its SHA-384 digest, and caches it in the local application data directory. The SDK and its service terms are provided by Tencent. OBS browser sources are configured via the public obs-websocket v5 protocol. [TRTC Docs](https://web.sdk.qcloud.com/trtc/webrtc/v5/doc/en/TRTC.html) · [OBS WebSocket Protocol](https://github.com/obsproject/obs-websocket/blob/master/docs/generated/protocol.md)
 
-抖音弹幕连接（`src/douyin/` 的签名、参数拼接、页面解析和消息格式）移植自 douyinLive 的 commit af34f7c，原作者今晚打打，MIT 许可证。protobuf 字段编号取自 douyinlive-proto v0.1.3。`src/douyin/recorded/` 里的对照数据是用 rust-anything 记录的 douyinLive 原版输出。这些都不是抖音官方接口，使用时应遵守抖音的用户协议。[douyinLive](https://github.com/jwwsjlm/douyinLive) · [douyinlive-proto](https://github.com/jwwsjlm/douyinlive-proto) · [rust-anything](https://github.com/erkamyaman/rust-anything)
+Local models are downloaded in an isolated Python environment. The weights, voices, tokenizers, and runtimes for Ming, ZONOS, and Qwen are governed by their respective licenses and terms. If you use a cloned voice, ensure you have permission for the source voice and recordings. macOS system voices are intended for personal preview; use a properly licensed voice source for public broadcasts. [Ming 4-bit Model Card](https://huggingface.co/jorgepb96/Ming-3.0-tts-0.5B-4bit) · [ZONOS3-Mini Model Card](https://huggingface.co/mlx-community/ZONOS3-Mini) · [Qwen Model Card](https://huggingface.co/mlx-community/Qwen2.5-1.5B-Instruct-4bit) · [MLX Audio](https://github.com/Blaizzy/mlx-audio) · [MLX LM](https://github.com/ml-explore/mlx-lm) · [Apple Software License](https://www.apple.com/legal/sla/)
 
-Rust 依赖版本由 Cargo.lock 固定。打包脚本按当前构建平台收集依赖的许可证正文，随应用存放于 Contents/Resources/ThirdParty.txt。
+The Douyin live chat connector (signing, query assembly, page parsing, and message decoding in `src/douyin/`) is ported from `douyinLive` commit `af34f7c` by 今晚打打 under the MIT License. Protobuf field numbers come from `douyinlive-proto` v0.1.3. Reference fixtures in `src/douyin/recorded/` were captured from the original `douyinLive` output using `rust-anything`. None of these are official Douyin APIs; use them in accordance with Douyin's terms of service. [douyinLive](https://github.com/jwwsjlm/douyinLive) · [douyinlive-proto](https://github.com/jwwsjlm/douyinlive-proto) · [rust-anything](https://github.com/erkamyaman/rust-anything)
+
+Rust dependency versions are pinned in `Cargo.lock`. The packaging script collects license texts for the active target platform and bundles them at `Contents/Resources/ThirdParty.txt`.
 
 ## douyinLive
 
