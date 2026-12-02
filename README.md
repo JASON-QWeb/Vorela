@@ -83,4 +83,4 @@ To build a clickable app bundle, run `./scripts/build-macos.sh` from the reposit
 
 ## License
 
-Vorela is released under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for third-party attributions, Douyin protocol notices, and model/SDK terms.
+Vorela is released under the [MIT License](LICENSE).

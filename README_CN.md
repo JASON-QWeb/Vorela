@@ -81,4 +81,4 @@ cargo run --locked
 
 ## 许可证
 
-Vorela 使用 [MIT 许可证](LICENSE)。抖音协议移植、模型和 SDK 的来源见 [NOTICE_CN.md](NOTICE_CN.md)。
+Vorela 使用 [MIT 许可证](LICENSE)。
