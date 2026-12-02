@@ -1,5 +1,6 @@
 import { audienceFeed, LINE_LIMIT, trimComposerText } from "./studio-audience.js";
 import { setupDeskControls } from "./studio-controls.js";
+import { setupStarPrompt } from "./github-star.js";
 import { loadDances, paintDance } from "./studio-dance.js";
 import { monitorFrames } from "./studio-monitor.js";
 import { setupLibrary, timespan } from "./studio-library.js";
@@ -25,6 +26,7 @@ import {
   voiceStatus,
   servicesStarting,
   obsApp,
+  obsBroadcasting,
   obsStream,
   settingsDirty,
 } from "./settings.js";
@@ -39,6 +41,7 @@ let mode = "say",
   statusRequest = null,
   visibleConfig = false;
 const { loadTracks, loadBgm, paintLibrary } = setupLibrary();
+const starPrompt = setupStarPrompt();
 const monitor = monitorFrames(request, url => { frameUrl = url; showPoster(); });
 const paintEvents = audienceFeed(prefill);
 const names = {
@@ -255,6 +258,7 @@ async function tick(refresh = false) {
     if (poll.signal.aborted || !acceptDeskBoot(startedOn, v.boot_id)) return;
     syncLive(v);
     paint(v);
+    starPrompt.sync((v.phase === "idle" || v.phase === "ended") && !obsBroadcasting());
     timer++;
     if (document.hidden) monitor.cancel();
     void monitor.sync(v, !document.hidden && !visibleConfig);
@@ -263,6 +267,7 @@ async function tick(refresh = false) {
     if (!document.hidden && !poll.signal.aborted && visibleConfig && (refresh || timer % 4 === 0)) void obsStream();
   } catch (e) {
     if (poll.signal.aborted) return;
+    starPrompt.sync(false);
     el("phase").textContent = t("本机连接中断");
     el("lamp").className = "warn";
     el("message").textContent = e.message;
@@ -387,6 +392,7 @@ const quickActions = el("quickActions").querySelectorAll("button");
 for (const button of quickActions) {
   action(button.id, async () => {
     await api("/api/command", { kind: "action", text: button.dataset.action });
+    starPrompt.recordUse();
     notify(t("已发送动作 · {0}", button.textContent));
     await tick();
   });
@@ -402,6 +408,7 @@ action("send", async () => {
   const text = composerText("请输入播出内容");
   const sentRevision = draftRevision;
   await api("/api/command", { kind: mode, text, viewer: replyViewer });
+  starPrompt.recordUse();
   if (sentRevision === draftRevision) {
     replyViewer = undefined;
     el("line").value = "";
@@ -429,6 +436,7 @@ action("toggleChoreo", async () => {
 action("soundcheck", async () => {
   const text = composerText("请输入试音文字");
   await api("/api/soundcheck", { text });
+  starPrompt.recordUse();
   notify(t("已向独立舞台发送试音"));
   await tick();
 });
@@ -449,6 +457,7 @@ action("audition", async () => {
     player.src = audioUrl;
     player.hidden = false;
     await player.play();
+    starPrompt.recordUse();
   } finally {
     setButtonLabel(el("audition"), t(mode === "reply" ? "试听回复" : "本机试听"));
   }
@@ -485,6 +494,7 @@ async function previewAudioWithFallback(primaryUrl, wavUrl) {
     player.src = audioUrl;
     player.hidden = false;
     await player.play();
+    starPrompt.recordUse();
   };
   try {
     await playUrl(primaryUrl);

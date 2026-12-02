@@ -359,6 +359,95 @@ class StudioControls(unittest.TestCase):
         self.assertEqual(played["revision"], glass["revision"] + 1)
         self.assertTrue(played["enabled"])
 
+    def test_star_invitation_waits_for_six_previews_and_idle_then_remembers_dismissal(self):
+        page = self.page
+        marker = self.settings_file.parent / "github-star-prompt-dismissed"
+        self.addCleanup(marker.unlink, missing_ok=True)
+        methods = []
+
+        def github(route):
+            methods.append(route.request.method)
+            # Exercise a failed star without changing the developer's GitHub account.
+            route.fulfill(json="star" if route.request.method == "GET" else False)
+
+        page.route("**/api/github-star", github)
+        page.clock.install()
+        page.reload()
+        panel = page.locator("#starPrompt")
+        expect(page.locator("#start")).to_be_enabled()
+        page.locator("#addBgm").set_input_files(audio_file("Star invitation test"))
+        track = page.locator("#bgmTracks option").filter(has_text="Star invitation test")
+        expect(track).to_have_count(1)
+        page.locator("#bgmTracks").select_option(value=track.get_attribute("value"))
+
+        def preview(n):
+            page.locator("#previewBgm").click()
+            page.wait_for_function("n => Number(localStorage.getItem('vorela.github-star.uses')) === n", arg=n)
+            page.wait_for_function("document.getElementById('audio').paused")
+
+        for n in range(1, 6):
+            preview(n)
+        page.clock.fast_forward(31_000)
+        expect(panel).to_be_hidden()
+        self.assertEqual(methods, [])
+        preview(6)
+        page.clock.fast_forward(20_000)
+        page.keyboard.press("Shift")
+        page.clock.fast_forward(15_000)
+        expect(panel).to_be_hidden()
+        self.assertEqual(methods, [])
+        page.clock.fast_forward(16_000)
+        expect(panel).to_be_visible()
+        self.assertEqual(methods, ["GET"])
+        page.locator("#starWithGh").click()
+        expect(page.locator("#starOnGithub")).to_be_visible()
+        self.assertEqual(methods, ["GET", "PUT"])
+        with page.expect_response("**/api/github-star/dismiss") as dismissed:
+            page.locator("#dismissStar").click()
+        self.assertTrue(dismissed.value.ok)
+        expect(panel).to_be_hidden()
+        self.assertTrue(marker.is_file())
+        self.assertEqual(self.local_api("github-star"), "hidden")
+
+        page.reload()
+        expect(page.locator("#start")).to_be_enabled()
+        page.clock.fast_forward(31_000)
+        expect(panel).to_be_hidden()
+        self.assertEqual(methods, ["GET", "PUT"])
+
+    def test_already_starred_skips_the_invitation_and_a_successful_click_confirms_it(self):
+        page, methods = self.page, []
+        marker = self.settings_file.parent / "github-star-prompt-dismissed"
+        self.addCleanup(marker.unlink, missing_ok=True)
+        mode = "hidden"
+
+        def github(route):
+            methods.append(route.request.method)
+            route.fulfill(json=mode if route.request.method == "GET" else True)
+
+        def reopen():
+            page.reload()
+            expect(page.locator("#start")).to_be_enabled()
+            with page.expect_response("**/api/github-star"):
+                page.clock.fast_forward(31_000)
+
+        page.route("**/api/github-star", github)
+        page.evaluate("localStorage.setItem('vorela.github-star.uses', '6')")
+        page.clock.install()
+        reopen()
+        expect(page.locator("#starPrompt")).to_be_hidden()
+        mode = "star"
+        reopen()
+        expect(page.locator("#starWithGh")).to_be_visible()
+        self.assertEqual(methods, ["GET", "GET"])
+        with page.expect_response("**/api/github-star/dismiss") as dismissed:
+            page.locator("#starWithGh").click()
+        self.assertTrue(dismissed.value.ok)
+        expect(page.locator("#notice")).to_have_text("感谢你给 Vorela 点了 Star！")
+        expect(page.locator("#starPrompt")).to_be_hidden()
+        self.assertEqual(methods, ["GET", "GET", "PUT"])
+        self.assertTrue(marker.is_file())
+
     def test_two_enter_presses_while_credential_save_is_pending(self):
         page = self.page
         page.get_by_role("button", name="设置", exact=True).click()

@@ -559,6 +559,8 @@ function showStream(s, error) {
   button.className = s.live ? "danger" : "primary";
 }
 
+export const obsBroadcasting = () => stream?.live === true;
+
 // Polls OBS with the saved port and password.
 export async function obsStream() {
   if (streamPolling) return;

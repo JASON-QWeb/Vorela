@@ -43,6 +43,17 @@ Ready for YouTube, TikTok, Douyin, and more — from landscape acoustic sets to 
 
 Requires an Apple Silicon Mac running **macOS 14 or later**.
 
+### Install with Your Agent
+
+Copy this prompt into an AI assistant that can run commands on your Mac:
+
+```text
+Install Vorela on this Mac and verify that the app opens. Follow the installation guide:
+https://raw.githubusercontent.com/JASON-QWeb/Vorela/main/docs/ai-install.md
+```
+
+### Install manually
+
 1. Download the latest DMG from [GitHub Releases](https://github.com/JASON-QWeb/Vorela/releases/latest), open it, and drag **Vorela** into Applications.
    > If macOS blocks the first launch, allow it under **System Settings → Privacy & Security**.
 2. Install FFmpeg (for audio processing) and `uv` (for local MLX models):

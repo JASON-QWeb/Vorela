@@ -84,6 +84,30 @@ dialog p {
   animation: toastIn 180ms var(--ease);
 }
 
+.star-prompt {
+  position: fixed;
+  top: 76px;
+  right: 16px;
+  z-index: 30;
+  max-width: calc(100vw - 32px);
+  padding: 14px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-frame);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+.star-prompt p {
+  margin: 0 0 8px;
+  font-weight: 600;
+}
+
+.github-link {
+  color: var(--ink-soft);
+  font-size: 13px;
+  text-underline-offset: 3px;
+}
+
 @keyframes toastIn {
   from {
     opacity: 0;

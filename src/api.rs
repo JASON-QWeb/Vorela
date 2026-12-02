@@ -1,4 +1,5 @@
 mod bgm_control;
+mod github_star;
 mod live_controls;
 mod reply;
 mod start;
@@ -130,6 +131,7 @@ pub fn routes() -> Router<App> {
         .route("/api/recording", post(recording))
         .route("/api/quit", post(quit))
         .route("/sdk/trtc.js", get(sdk))
+        .merge(github_star::routes())
         .merge(live_controls::routes())
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .merge(audience_inputs)

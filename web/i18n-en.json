@@ -1,4 +1,12 @@
 {
+  "在 GitHub 上支持 Vorela": "Support Vorela on GitHub",
+  "喜欢 Vorela？给项目点个 Star 吧。": "Enjoying Vorela? Give it a star on GitHub.",
+  "用 GitHub CLI 点 Star": "Star with GitHub CLI",
+  "前往 GitHub": "Open GitHub",
+  "不再提醒": "Don't ask again",
+  "感谢你给 Vorela 点了 Star！": "Thanks for starring Vorela!",
+  "未能确认 Star，可以前往 GitHub 查看。": "Couldn't confirm the star. You can check on GitHub.",
+  "无法保存 Star 提醒偏好": "Couldn't save your star reminder preference",
   "有{0}份礼物超出明细上限，已计入汇总答谢": "{0} gifts exceeded the itemized limit and will receive a collective thank-you.",
   "背景音乐音量（%）": "Background music volume (%)",
   "Vorela · 舞台输出": "Vorela · Stage Output",

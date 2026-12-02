@@ -102,7 +102,8 @@ static void installMenus(AvatarDesktop *desktop) {
     if (local || [url.absoluteString isEqualToString:@"about:blank"]) return YES;
     if (view == self.controlWindow.contentView && action.sourceFrame.mainFrame &&
         action.navigationType == WKNavigationTypeLinkActivated &&
-        [url.absoluteString isEqualToString:@"https://obsproject.com/download"]) {
+        ([url.absoluteString isEqualToString:@"https://obsproject.com/download"] ||
+         [url.absoluteString isEqualToString:@"https://github.com/JASON-QWeb/Vorela"])) {
         [NSWorkspace.sharedWorkspace openURL:url];
     }
     return NO;

@@ -20,7 +20,7 @@
 
 ## 直播效果
 
-横屏、竖屏自由切换，适配 YouTube、TikTok、抖音等主流平台——吉他弹唱、游戏互动、美妆带货、日常聊天都能开播。
+YouTube、TikTok、抖音等横屏、竖屏均支持——吉他弹唱、游戏互动、美妆带货、日常聊天都能开播。
 
 <p align="center">
   <img src="assets/demo/youtube-acoustic.gif" width="640" alt="YouTube 横屏直播中，主播边弹吉他边唱歌，右侧聊天栏随演唱滚动" />
@@ -42,6 +42,15 @@
 ## 安装
 
 适用于 Apple Silicon Mac（**macOS 14 或更新版本**）。
+
+### 交给 Agent 快速安装
+
+```text
+请按这份指南帮我在这台 Mac 上安装 Vorela，并验证应用可以打开。
+https://raw.githubusercontent.com/JASON-QWeb/Vorela/main/docs/ai-install.md
+```
+
+### 手动安装
 
 1. 前往 [GitHub Releases](https://github.com/JASON-QWeb/Vorela/releases/latest) 下载最新版 DMG，打开后把 **Vorela** 拖入「应用程序」。
    > 首次启动若被系统拦截，可在「系统设置 → 隐私与安全性」确认打开。

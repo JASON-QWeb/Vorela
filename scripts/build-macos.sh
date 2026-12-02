@@ -40,7 +40,7 @@ install -m 644 LICENSE "$app/Contents/Resources/LICENSE"
 install -m 644 NOTICE.md NOTICE_CN.md "$app/Contents/Resources/"
 install -m 644 README.md README_CN.md "$app/Contents/Resources/"
 mkdir -p "$app/Contents/Resources/docs" "$app/Contents/Resources/web"
-install -m 644 docs/live-guide.md docs/live-guide-cn.md docs/development.md docs/development-cn.md "$app/Contents/Resources/docs/"
+install -m 644 docs/ai-install.md docs/live-guide.md docs/live-guide-cn.md docs/development.md docs/development-cn.md "$app/Contents/Resources/docs/"
 install -m 644 web/mark.png "$app/Contents/Resources/web/mark.png"
 install -m 644 scripts/inspect-recording.py "$app/Contents/Resources/inspect-recording.py"
 for asset in avatars/cn/xiaorou_knowledge_base.txt avatars/en/knowledge_base.txt avatars/{cn,en}/song_titles.txt; do
