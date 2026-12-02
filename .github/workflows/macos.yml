@@ -1,55 +1,100 @@
-name: macOS build and release
+name: CI and macOS release
 
 on:
   pull_request:
   push:
     branches: [main]
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  checks:
+    runs-on: ubuntu-24.04
+    outputs:
+      docs_only: ${{ steps.changes.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify documentation-only changes
+        id: changes
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # HEAD is the test merge on PRs. An unknown base keeps the macOS tests enabled.
+          if git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null &&
+             git diff --quiet --no-renames "$BASE_SHA" HEAD -- . \
+               ':(top,exclude,glob)*.md' ':(top,exclude,glob)docs/**/*.md'; then
+            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify release tag matches Cargo.toml
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: python3 {0}
+        run: |
+          import os
+          import re
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["package"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != f"v{version}" or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              raise SystemExit(f"Expected a vX.Y.Z tag matching Cargo.toml ({version}), got {tag}")
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check Rust formatting
+        run: |
+          rustup update stable --no-self-update
+          rustup component add rustfmt --toolchain stable
+          cargo +stable fmt --all -- --check
+      - name: Test web UI
+        run: node --test tests/*.test.mjs
+      - name: Test model downloads
+        run: |
+          python3 -m venv "$RUNNER_TEMP/download-tests"
+          "$RUNNER_TEMP/download-tests/bin/pip" install 'huggingface_hub>=1,<2' tqdm
+          "$RUNNER_TEMP/download-tests/bin/python" tests/test_model_download.py
+      - name: Check i18n
+        run: python3 scripts/check-i18n.py
+
+  macos:
+    needs: checks
+    if: needs.checks.outputs.docs_only != 'true'
     runs-on: macos-15
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Prepare test dependencies
+      - name: Test Rust on macOS
         run: |
           rustup update stable --no-self-update
           rustup default stable
-          rustup component add rustfmt
           command -v ffmpeg || brew install ffmpeg
-          python3 -m venv "$RUNNER_TEMP/download-tests"
-          "$RUNNER_TEMP/download-tests/bin/pip" install 'huggingface_hub>=1,<2' tqdm
-      - name: Test
-        run: |
-          cargo fmt --all -- --check
           cargo test --locked
-          node --test tests/*.test.mjs
-          "$RUNNER_TEMP/download-tests/bin/python" tests/test_model_download.py
-          python3 scripts/check-i18n.py
       - name: Build installable disk image
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         run: |
           ./scripts/build-dmg.sh
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             test -f "dist/Vorela-${GITHUB_REF_NAME#v}-macOS-arm64.dmg"
           fi
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         with:
           name: macOS-arm64
           path: dist/*.dmg
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: macos
     runs-on: ubuntu-latest
     permissions:
       contents: write
