@@ -1,0 +1,14 @@
+{
+  "name": "Check dependency license collection",
+  "description": "Verify that the packaging script can collect the license texts of the locked Cargo dependencies for this host.",
+  "version": "1",
+  "enabled": true,
+  "when": {
+    "type": "fileEdited",
+    "patterns": ["Cargo.toml", "Cargo.lock", "NOTICE*.md"]
+  },
+  "then": {
+    "type": "runCommand",
+    "command": "python3 scripts/notices.py /dev/null"
+  }
+}

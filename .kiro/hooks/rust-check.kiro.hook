@@ -1,0 +1,15 @@
+{
+  "name": "Check and test Rust",
+  "description": "Type-check the crate and run the Rust suite with the committed lockfile.",
+  "version": "1",
+  "enabled": true,
+  "when": {
+    "type": "fileEdited",
+    "patterns": ["src/**/*.rs", "tests/**/*.rs"]
+  },
+  "then": {
+    "type": "runCommand",
+    "command": "cargo check --locked && cargo test --locked",
+    "timeout": 600
+  }
+}

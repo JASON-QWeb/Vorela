@@ -1,0 +1,14 @@
+{
+  "name": "Check English UI translations",
+  "description": "Run the UI string check when localized text or a default speech profile changes.",
+  "version": "1",
+  "enabled": true,
+  "when": {
+    "type": "fileEdited",
+    "patterns": ["web/*.html", "web/*.js", "web/i18n-en.json", "src/**/*.rs", "prompts/defaults/*.json"]
+  },
+  "then": {
+    "type": "runCommand",
+    "command": "python3 scripts/check-i18n.py"
+  }
+}

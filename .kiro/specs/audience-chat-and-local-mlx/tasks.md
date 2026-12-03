@@ -1,0 +1,8 @@
+# Audience and MLX implementation tasks
+
+- [x] 1. Follow the selected Douyin room and settle cumulative gifts on completion or inactivity. `src/douyin/watch_tests.rs` checks room changes and wakeups. `src/douyin/combos/tests/settlement.rs` exercises late completions and gift counts. Covers 1.1 and 1.2.
+- [x] 2. Bind YouTube polling to the session lifetime. The video lookup, backlog handling, and event conversion live in `src/audience.rs`. `src/audience/tests.rs` checks collector cleanup on stop and task cancellation. Covers 1.3.
+- [x] 3. Authorize HTTP ingest, validate the event, and deduplicate by source and ID. `src/server.rs` selects the ingest token, `src/api/tests.rs` checks the body limit, and `src/audience/tests.rs` checks duplicate delivery and legacy gift input. Covers 2.1 and 2.2.
+- [x] 4. Route comments and gifts into speech, apply viewer-scoped follow-up history, and defer song gifts. Queue selection is in `src/speech.rs`, viewer matching in `src/replies.rs`, and post-song readout in `src/speech/song.rs`. `src/audience/tests.rs` checks that gifts and joins leave a song uninterrupted. Covers 3.1–3.3.
+- [x] 5. Launch the two local services and expose their status and stop controls. `src/api/tests/model_services.rs` checks readiness, process ownership, and stop cleanup. `tests/studio-model-services.test.mjs` exercises the desk's progress polling through readiness. Covers 4.1, 4.2, and 4.4.
+- [x] 6. Validate voice download settings before process creation and bound retries in the downloader. `src/api/tests/model_services.rs` checks invalid launch options. `tests/test_model_download.py` covers retry budgets, mirror selection, rate limits, and local disk errors. Covers 4.3.
