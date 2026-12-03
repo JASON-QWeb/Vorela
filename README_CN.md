@@ -8,7 +8,7 @@
 
 [English](README.md) · 简体中文
 
-[直播操作手册](docs/live-guide-cn.md) · [开发与打包](docs/development-cn.md) · [来源与授权](NOTICE_CN.md)
+[官网](https://www.vorela.cc) · [直播操作手册](docs/live-guide-cn.md)
 
 </div>
 

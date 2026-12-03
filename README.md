@@ -8,7 +8,7 @@
 
 English · [简体中文](README_CN.md)
 
-[Live Guide](docs/live-guide.md) · [Development & Packaging](docs/development.md) · [Credits & Notices](NOTICE.md)
+[Website](https://www.vorela.cc) · [Live Guide](docs/live-guide.md)
 
 </div>
 

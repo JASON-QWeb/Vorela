@@ -134,6 +134,8 @@ textarea {
 
 .brand {
   display: inline-flex;
+  justify-self: start;
+  text-decoration: none;
   align-items: center;
   gap: 10px;
   min-width: 0;
